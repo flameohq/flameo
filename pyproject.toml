@@ -7,6 +7,21 @@ name = "flameo"
 version = "0.2.0"
 description = "An asynchronous Python web framework with ASGI and RSGI support"
 readme = "README.md"
+authors = [
+  { name = "Mozammel Hoque", email = "mozammelshbl@gmail.com" },
+]
+maintainers = [
+  { name = "Mozammel Hoque", email = "mozammelshbl@gmail.com" },
+]
+keywords = [
+  "web framework",
+  "asgi",
+  "rsgi",
+  "async",
+  "granian",
+  "uvloop",
+  "http server",
+]
 license = {text = "MIT"}
 requires-python = ">=3.10"
 classifiers = [
@@ -50,8 +65,8 @@ templates = ["jinja2>=3.1"]
 test = ["aiofiles>=23", "aiosqlite>=0.20", "aio-pika>=9", "cryptography>=42", "jinja2>=3.1", "numpy>=1.24", "pytest>=8", "pytest-asyncio>=0.23", "pytest-cov>=5"]
 
 [project.urls]
-Repository = "https://github.com/HqShiblu/hyperloop-test"
-Issues = "https://github.com/HqShiblu/hyperloop-test/issues"
+Repository = "https://github.com/flameohq/flameo"
+Issues = "https://github.com/flameohq/flameo/issues"
 
 [tool.setuptools.packages.find]
 include = ["flameo*"]
