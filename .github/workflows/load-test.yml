@@ -44,7 +44,7 @@ jobs:
       WARMUP: ${{ github.event.inputs.warmup || '3' }}
     services:
       postgres:
-        image: postgres:16
+        image: postgres:18
         env:
           POSTGRES_USER: bench
           POSTGRES_PASSWORD: bench
@@ -61,7 +61,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.15"
           cache: pip
 
       - name: Install system load generator
