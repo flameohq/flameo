@@ -1,8 +1,8 @@
-fastapi==0.116.1
+fastapi==0.168.4
 sanic==25.12.1
-robyn==0.72.2
-granian==2.5.4
-asyncpg==0.30.0
-aiohttp==3.12.15
+robyn==0.88.0
+granian==2.8.10
+asyncpg==0.32.0
+aiohttp==3.14.5
 jinja2==3.1.6
-uvloop==0.21.0; platform_system != "Windows"
+uvloop==0.22.1; platform_system != "Windows"
