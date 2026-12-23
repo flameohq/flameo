@@ -7,8 +7,8 @@
 <div align="center">
 
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Tests](https://github.com/HqShiblu/hyperloop-test/actions/workflows/tests.yml/badge.svg)](https://github.com/HqShiblu/hyperloop-test/actions/workflows/tests.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/HqShiblu/hyperloop-test)
+[![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)](https://github.com/flameohq/flameo/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/flameohq/flameo)
 [![Version](https://img.shields.io/badge/version-0.2.0-blue)](pyproject.toml)
 [![Protocols](https://img.shields.io/badge/protocols-ASGI%20%7C%20RSGI-ff6b35)](#asgi-rsgi-and-uvloop)
 
@@ -128,8 +128,7 @@ Replace `postgres` with `mysql`, `sqlite`, `oracle`, or `mongo` for your databas
 ## Documentation
 
 - [Feature tour](#features)
-- [CLI](#cli)
-- [Protocols and event loops](#asgi-rsgi-and-uvloop)
+- [CLI](https://flameo.fyi/cli)
 - [Optional extras](#optional-extras)
 - [Load-test benchmarks](benchmarks/README.md)
 - [Test scope and coverage map](tests/README.md)
