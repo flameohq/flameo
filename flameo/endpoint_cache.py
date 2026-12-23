@@ -2,32 +2,38 @@
 
 Two related concerns live here:
 
-1. ``@app.cache(ttl=...)`` / ``@router.cache(ttl=...)`` response caching.
-   Cached routes are keyed on ``METHOD + originalUrl`` (path + raw query
-   string), store only completed 2xx non-streamed responses that set no
-   cookies, and replay through the regular ``Response._send_body`` funnel
-   so session-finalize, content-length handling and per-request
-   compression negotiation all keep working on the hit path.
+1. ``@app.cache(ttl=..., headers=...)`` / ``@router.cache(...)``
+   response caching. Cached routes are keyed on ``METHOD + originalUrl``
+   (path + raw query string), plus a digest of any listed request header
+   values. Only completed 2xx non-streamed responses that set no cookies
+   are stored, and replay goes through the regular ``Response._send_body``
+   funnel so session-finalize, content-length handling and per-request
+   compression negotiation all keep working on the hit path. When the app
+   is built with ``cache_key=...`` entries are encrypted with AES-256-GCM
+   before being handed to the store.
 
 2. ``MemoryCacheStore`` — the Redis-compatible subset handed to every
    handler/middleware that declares a ``cache`` parameter when no
    ``cache_config`` was given (and the internal store for cached
-   endpoint entries). All JSON (de)serialization uses orjson.
+   endpoint entries). All JSON (de)serialization uses fastsimdjson.
 """
 
 import base64
+import hashlib
+import hmac
+import json
+import os
 import time
 import warnings
 from collections import OrderedDict
 
-import orjson
+import fastsimdjson
 
 _EPCACHE_PREFIX = "flameo:epcache:"
 _MEMORY_STORE_MAX = 1024
 
 _CACHE_WARNING = (
-    "[flameo] Caching may not work accurately for HTTP methods "
-    "other GET and HEAD"
+    "[flameo] Caching is disabled for HTTP methods other than GET and HEAD"
 )
 
 
@@ -48,7 +54,7 @@ class MemoryCacheStore:
     Values are stored as given and returned as strings from ``get()``
     (bytes are decoded utf-8). ``ex`` is always seconds. ``nx=True``
     stores only when the key does not exist (or has expired). All JSON
-    work goes through orjson.
+    work goes through fastsimdjson.
     """
 
     __slots__ = ("_data",)
@@ -108,13 +114,13 @@ class MemoryCacheStore:
         return self._live_slot(key) is not None
 
     async def set_json(self, key, value, ex=None, nx=False):
-        return await self.set(key, orjson.dumps(value), ex=ex, nx=nx)
+        return await self.set(key, fastsimdjson.dumpb(value), ex=ex, nx=nx)
 
     async def get_json(self, key):
         v = await self.get(key)
         if v is None:
             return None
-        return orjson.loads(v)
+        return fastsimdjson.loads(v)
 
     async def incr(self, key, amount=1):
         slot = self._live_slot(key)
@@ -169,12 +175,12 @@ class MemoryCacheStore:
 # ----------------------------------------------------------------------
 
 async def _redis_set_json(self, key, value, ex=None, nx=False):
-    return await self.set(key, orjson.dumps(value), ex=ex, nx=nx)
+    return await self.set(key, fastsimdjson.dumpb(value), ex=ex, nx=nx)
 
 
 async def _redis_get_json(self, key):
     v = await self.get(key)
-    return None if v is None else orjson.loads(v)
+    return None if v is None else fastsimdjson.loads(v)
 
 
 async def _redis_rate_limit_hit(self, key, window_ms):
@@ -216,12 +222,13 @@ class EndpointCacheSpec:
     live in a separate internal store so neither can evict the other.
     """
 
-    __slots__ = ("ttl", "ex_redis", "_client")
+    __slots__ = ("ttl", "ex_redis", "_client", "headers")
 
-    def __init__(self, ttl):
+    def __init__(self, ttl, headers=None):
         self.ttl = ttl
         self.ex_redis = max(1, int(ttl))
         self._client = None
+        self.headers = tuple(headers) if headers else ()
 
     def resolve(self, host):
         c = host.CACHE
@@ -233,23 +240,119 @@ class EndpointCacheSpec:
             return c, c
         return host._memory_cache, host._response_memory_cache
 
-    def key_for(self, req):
-        return f"{_EPCACHE_PREFIX}{req.method}:{req.originalUrl}"
+    def key_for(self, req, codec=None):
+        if not self.headers:
+            return f"{_EPCACHE_PREFIX}{req.method}:{req.originalUrl}"
+        request_headers = getattr(req, "headers", None) or {}
+        digest = (
+            codec.header_digest(self.headers, request_headers)
+            if codec is not None
+            else _header_digest(self.headers, request_headers)
+        )
+        return f"{_EPCACHE_PREFIX}h:{digest}:{req.method}:{req.originalUrl}"
 
 
 def warn_uncacheable_method(stacklevel=3):
     warnings.warn(_CACHE_WARNING, UserWarning, stacklevel=stacklevel)
 
 
+def _header_digest(names, headers, key=None):
+    pairs = []
+    for name in names:
+        value = headers.get(name) if headers else None
+        if isinstance(value, (bytes, bytearray)):
+            value = value.decode("latin-1")
+        elif value is not None and not isinstance(value, str):
+            value = str(value)
+        pairs.append([name, value])
+    canonical = json.dumps(
+        pairs, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    if key is not None:
+        return hmac.new(key, canonical, hashlib.sha256).hexdigest()
+    return hashlib.sha256(canonical).hexdigest()
+
+
+class CacheCodec:
+    """Encrypts endpoint-cache entries and keys header-value digests."""
+
+    __slots__ = ("_aes", "_header_key")
+
+    _MAGIC = b"FEC1"
+    _NONCE_LEN = 12
+
+    def __init__(self, master_key):
+        if isinstance(master_key, str):
+            master = master_key.encode("utf-8")
+        elif isinstance(master_key, (bytes, bytearray)):
+            master = bytes(master_key)
+        else:
+            raise TypeError("[flameo] cache_key must be a string or bytes")
+        try:
+            from cryptography.hazmat.primitives import hashes
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+            from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+        except ImportError as exc:
+            raise ImportError(
+                "[flameo] cache_key requires the 'cryptography' package.\n"
+                "Install it with:\n\n    pip install cryptography\n\n"
+                "or: pip install 'flameo[cache]'"
+            ) from exc
+        salt = b"flameo-epcache-v1"
+        entry_key = HKDF(
+            algorithm=hashes.SHA256(), length=32, salt=salt,
+            info=b"entry-aesgcm",
+        ).derive(master)
+        self._aes = AESGCM(entry_key)
+        self._header_key = HKDF(
+            algorithm=hashes.SHA256(), length=32, salt=salt,
+            info=b"header-hmac",
+        ).derive(master)
+
+    def header_digest(self, names, headers):
+        return _header_digest(names, headers, self._header_key)
+
+    def encrypt(self, cache_key, plaintext):
+        nonce = os.urandom(self._NONCE_LEN)
+        ciphertext = self._aes.encrypt(
+            nonce, plaintext, cache_key.encode("utf-8"),
+        )
+        token = self._MAGIC + nonce + ciphertext
+        return base64.urlsafe_b64encode(token).decode("ascii")
+
+    def decrypt(self, cache_key, payload):
+        try:
+            if isinstance(payload, (bytes, bytearray)):
+                payload = payload.decode("ascii")
+            if not isinstance(payload, str):
+                return None
+            raw = base64.b64decode(
+                payload.encode("ascii"), altchars=b"-_", validate=True,
+            )
+            header_len = len(self._MAGIC) + self._NONCE_LEN
+            if (
+                len(raw) < header_len + 16
+                or raw[:len(self._MAGIC)] != self._MAGIC
+            ):
+                return None
+            nonce = raw[len(self._MAGIC):header_len]
+            ciphertext = raw[header_len:]
+            return self._aes.decrypt(
+                nonce, ciphertext, cache_key.encode("utf-8"),
+            )
+        except Exception:
+            return None
+
+
 # ----- entry codec -----------------------------------------------------
 # Canonical entry: (status:int, headers:list[tuple[str, str|list]],
 #                   content_type:str, body:bytes)
-# Redis payload: orjson {"s","h","ct","b":base64}. The memory store keeps
+# Redis payload: fastsimdjson {"s","h","ct","b":base64}. The memory store keeps
 # the same encoded bytes (it is just a different backend for the blob).
 
 def _encode_entry(entry):
     status, headers, ct, body = entry
-    return orjson.dumps({
+    return fastsimdjson.dumpb({
         "s": status,
         "h": [[k, v] for k, v in headers],
         "ct": ct,
@@ -260,8 +363,8 @@ def _encode_entry(entry):
 def _decode_entry(payload):
     try:
         if isinstance(payload, (bytes, bytearray)):
-            payload = payload.decode("ascii")
-        raw = orjson.loads(payload)
+            payload = payload.decode("utf-8")
+        raw = fastsimdjson.loads(payload)
         return (
             raw["s"],
             [(k, v) for k, v in raw["h"]],
@@ -273,6 +376,55 @@ def _decode_entry(payload):
 
 
 # ----- hit / miss machinery (shared by ASGI + RSGI dispatches) ---------
+
+def _header_text(value):
+    if isinstance(value, (bytes, bytearray)):
+        return value.decode("latin-1")
+    return str(value)
+
+
+def _header_state_from_pairs(pairs):
+    state = {}
+    for key, value in pairs:
+        name = _header_text(key).lower()
+        if isinstance(value, list):
+            values = tuple(_header_text(item) for item in value)
+        else:
+            values = (_header_text(value),)
+        if name in state:
+            state[name] = state[name] + values
+        else:
+            state[name] = values
+    return state
+
+
+def _snapshot_header_state(res):
+    header_map = getattr(res, "_header_map", None)
+    if hasattr(res, "_header_map"):
+        if not header_map:
+            return {}
+        return _header_state_from_pairs(list(header_map.items()))
+    hdr = getattr(res, "_hdr", None)
+    if not hdr:
+        return {}
+    return _header_state_from_pairs(list(hdr))
+
+
+def _filter_captured_headers(headers_pairs, snapshot):
+    if not snapshot:
+        return list(headers_pairs)
+    filtered = []
+    for key, value in headers_pairs:
+        name = _header_text(key).lower()
+        if isinstance(value, list):
+            values = tuple(_header_text(item) for item in value)
+        else:
+            values = (_header_text(value),)
+        if snapshot.get(name) == values:
+            continue
+        filtered.append((key, value))
+    return filtered
+
 
 async def _cache_get(client, key):
     try:
@@ -286,16 +438,19 @@ async def _cache_get(client, key):
 async def _replay_entry(res, entry):
     """Replay a cached response through the regular ``_send_body`` funnel.
 
-    Restores the handler-installed headers first, marks the hit, then
-    lets ``_send_body`` re-apply session finalize, content-length and
-    (per request) compression negotiation.
+    Merges the cached handler headers onto the current request's header
+    state (keeping middleware headers set for this request), marks the
+    hit, then lets ``_send_body`` re-apply session finalize,
+    content-length and (per request) compression negotiation.
     """
     status, headers, ct, body = entry
     ct_bytes = ct.encode("latin-1") if isinstance(ct, str) else ct
     if hasattr(res, "_header_map"):  # ASGI Response
-        # Start from the app's base headers (normally empty) so a replayed
-        # response carries exactly what the live path would have.
-        hmap = dict(getattr(res._app, "_base_header_map", None) or {})
+        current = res._header_map
+        if current is not None:
+            hmap = dict(current)
+        else:
+            hmap = dict(getattr(res._app, "_base_header_map", None) or {})
         for k, v in headers:
             kb = k.encode("latin-1")
             if isinstance(v, list):
@@ -304,14 +459,26 @@ async def _replay_entry(res, entry):
                 hmap[kb] = v.encode("latin-1")
         res._header_map = hmap
     else:  # RSGIResponse (str-pair ``_hdr`` list)
-        res._hdr = [(k, v) for k, v in headers]
+        existing = list(res._hdr) if res._hdr else []
+        stored = [(k, v) for k, v in headers]
+        stored_keys = {str(k).lower() for k, _ in stored}
+        merged = [
+            (k, v) for k, v in existing if str(k).lower() not in stored_keys
+        ]
+        for k, v in stored:
+            if isinstance(v, list):
+                merged.extend((k, item) for item in v)
+            else:
+                merged.append((k, v))
+        res._hdr = merged
     res.setHeader("X-Flameo-Cache", "HIT")
     await res._send_body(body, ct_bytes, status)
 
 
-async def _maybe_store(spec, client, key, capture, res):
+async def _maybe_store(spec, client, key, capture, res, codec=None):
     """Store the captured response if it qualifies (called after a clean
-    handler completion)."""
+    handler completion). When ``codec`` is given the encoded entry is
+    encrypted before it reaches the store."""
     if not capture or not res._sent:
         return
     if res._streamed or res._streaming:
@@ -329,6 +496,8 @@ async def _maybe_store(spec, client, key, capture, res):
     entry = (status, headers, capture["ct"], capture["body"])
     try:
         payload = _encode_entry(entry)
+        if codec is not None:
+            payload = codec.encrypt(key, payload)
     except Exception:
         return
     ex = spec.ttl if isinstance(client, MemoryCacheStore) else spec.ex_redis
@@ -338,24 +507,33 @@ async def _maybe_store(spec, client, key, capture, res):
         pass
 
 
-async def cached_invoke(spec, store, key, res, invoke):
+async def cached_invoke(spec, store, key, res, invoke, codec=None):
     """Cache lookup + capture around the raw handler invocation.
 
     ``invoke`` is a zero-arg async callable that runs the handler (with
     its injected slots already materialized). On a hit the handler never
     runs. Route middlewares have already run by the time this is called.
+    When ``codec`` is given stored entries are expected to be encrypted
+    tokens; anything that cannot be decrypted is treated as a miss.
+    If the response was already ended by middleware there is nothing to
+    look up or capture, so the handler is left untouched.
     """
+    if getattr(res, "_sent", False):
+        return None
     payload = await _cache_get(store, key)
     if payload is not None:
-        entry = _decode_entry(payload)
-        if entry is not None:
-            await _replay_entry(res, entry)
-            return None
+        if codec is not None:
+            payload = codec.decrypt(key, payload)
+        if payload is not None:
+            entry = _decode_entry(payload)
+            if entry is not None:
+                await _replay_entry(res, entry)
+                return None
     try:
         res.setHeader("X-Flameo-Cache", "MISS")
     except Exception:
         pass
-    capture = {}
+    capture = {"pre_headers": _snapshot_header_state(res)}
     res._cache_capture__ = capture
     ok = False
     try:
@@ -365,4 +543,4 @@ async def cached_invoke(spec, store, key, res, invoke):
     finally:
         res._cache_capture__ = None
         if ok:
-            await _maybe_store(spec, store, key, capture, res)
+            await _maybe_store(spec, store, key, capture, res, codec=codec)

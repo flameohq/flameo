@@ -221,6 +221,13 @@ def _extras(database: str, cache: str, templates: bool) -> List[str]:
     return extras
 
 
+def build_install_requirement(database: str, cache: str, templates: bool) -> str:
+    extras = _extras(database, cache, templates)
+    if extras:
+        return f"flameo[{','.join(extras)}]"
+    return "flameo"
+
+
 def build_readme(
     project_name: str,
     database: str = "none",
@@ -228,11 +235,9 @@ def build_readme(
     static: bool = False,
     templates: bool = False,
 ) -> str:
-    extras = _extras(database, cache, templates)
-    if extras:
-        install = f'pip install "flameo[{",".join(extras)}]"'
-    else:
-        install = "pip install flameo"
+    install = (
+        f'pip install "{build_install_requirement(database, cache, templates)}"'
+    )
 
     features: List[str] = []
     if database != "none":

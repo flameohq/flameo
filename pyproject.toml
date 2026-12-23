@@ -1,34 +1,19 @@
 [build-system]
-requires = ["setuptools>=77", "wheel"]
+requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "flameo"
-version = "0.1.1"
+version = "0.2.0"
 description = "An asynchronous Python web framework with ASGI and RSGI support"
 readme = "README.md"
-license = "MIT"
-license-files = ["LICENSE"]
-authors = [
-  { name = "Mozammel Hoque", email = "mozammelshbl@gmail.com" },
-]
-maintainers = [
-  { name = "Mozammel Hoque", email = "mozammelshbl@gmail.com" },
-]
-keywords = [
-  "web framework",
-  "asgi",
-  "rsgi",
-  "async",
-  "granian",
-  "uvloop",
-  "http server",
-]
+license = {text = "MIT"}
 requires-python = ">=3.10"
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Framework :: AsyncIO",
   "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",
@@ -41,8 +26,9 @@ classifiers = [
 ]
 dependencies = [
   "aiofiles>=23",
-  "granian>=2",
-  "orjson>=3.9",
+  "aiosqlite>=0.20",
+  "granian[reload]>=2",
+  "fastsimdjson>=2.2,<3",
   "pydantic>=2.0",
   "uvloop>=0.19; platform_system != 'Windows'",
 ]
@@ -51,8 +37,9 @@ dependencies = [
 flameo = "flameo.cli:main"
 
 [project.optional-dependencies]
-cache = ["redis[hiredis]>=5"]
+cache = ["redis[hiredis]>=5", "cryptography>=42"]
 compression = ["brotli>=1.1", "zstandard>=0.22"]
+rabbitmq = ["aio-pika>=9"]
 database = ["aiosqlite>=0.20", "asyncmy>=0.2", "asyncpg>=0.29", "oracledb>=2", "pymongo>=4.17"]
 sqlite = ["aiosqlite>=0.20"]
 mysql = ["asyncmy>=0.2", "cryptography"]
@@ -60,11 +47,11 @@ postgres = ["asyncpg>=0.29"]
 oracle = ["oracledb>=2"]
 mongo = ["pymongo>=4.17"]
 templates = ["jinja2>=3.1"]
-test = ["aiofiles>=23", "aiosqlite>=0.20", "jinja2>=3.1", "numpy>=1.24", "pytest>=8", "pytest-asyncio>=0.23", "pytest-cov>=5"]
+test = ["aiofiles>=23", "aiosqlite>=0.20", "aio-pika>=9", "cryptography>=42", "jinja2>=3.1", "numpy>=1.24", "pytest>=8", "pytest-asyncio>=0.23", "pytest-cov>=5"]
 
 [project.urls]
-Repository = "https://github.com/flameohq/flameo"
-Issues = "https://github.com/flameohq/flameo/issues"
+Repository = "https://github.com/HqShiblu/hyperloop-test"
+Issues = "https://github.com/HqShiblu/hyperloop-test/issues"
 
 [tool.setuptools.packages.find]
 include = ["flameo*"]

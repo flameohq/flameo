@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import ast
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from flameo import cli
+from flameo import cli, scaffold
 
 
 @pytest.fixture(autouse=True)
@@ -98,6 +100,74 @@ def test_startproject_cache_options(tmp_path, cache, enum_name):
     assert "cache_config=cache_config" in app_source
     assert "CACHE_URL=redis://localhost:6379/0" in env_source
     _compile_file(project / "app.py")
+
+
+def test_install_requirement_matches_selected_options():
+    assert scaffold.build_install_requirement("none", "none", False) == "flameo"
+    assert (
+        scaffold.build_install_requirement("sqlite", "none", False)
+        == "flameo[sqlite]"
+    )
+    assert (
+        scaffold.build_install_requirement("postgresql", "redis", True)
+        == "flameo[postgres,cache,templates]"
+    )
+    assert (
+        scaffold.build_install_requirement("mongodb", "valkey", True)
+        == "flameo[mongo,cache,templates]"
+    )
+
+
+def test_startproject_installs_selected_extras(tmp_path, monkeypatch, capsys):
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append((list(command), kwargs))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    project = _make_project(
+        tmp_path,
+        "installed",
+        extra=[
+            "--database", "postgresql",
+            "--cache", "redis",
+            "--templates",
+            "--install",
+        ],
+    )
+    assert (project / "app.py").is_file()
+    assert len(calls) == 1
+    assert calls[0][0] == [
+        sys.executable, "-m", "pip", "install",
+        "flameo[postgres,cache,templates]",
+    ]
+    assert calls[0][1]["cwd"] == str(project)
+    assert "Installed: flameo[postgres,cache,templates]" in capsys.readouterr().out
+
+
+def test_startproject_does_not_install_without_flag(tmp_path, monkeypatch):
+    def fail_run(*args, **kwargs):
+        raise AssertionError("pip should not run without --install")
+
+    monkeypatch.setattr(cli.subprocess, "run", fail_run)
+    _make_project(tmp_path, "noinstall")
+
+
+def test_startproject_install_failure_is_reported(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=2),
+    )
+    assert (
+        cli.main([
+            "startproject", "failed", "--directory", str(tmp_path),
+            "--no-input", "--install",
+        ])
+        == 1
+    )
+    assert "failed to install flameo" in capsys.readouterr().err
 
 
 def test_startproject_static_and_templates(tmp_path):
@@ -521,11 +591,12 @@ def test_run_uds_still_validates_explicit_host(monkeypatch, capsys):
     assert "argv" not in captured
 
 
-def test_run_missing_granian_reports_reinstall(monkeypatch, capsys):
+def test_run_missing_granian_reports_install_hint(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_granian_available", lambda: False)
     assert cli.main(["run", "app:app"]) == 1
     error = capsys.readouterr().err
     assert "required Flameo dependency" in error
+    assert 'pip install "granian[reload]"' in error
     assert "pip install --force-reinstall flameo" in error
 
 

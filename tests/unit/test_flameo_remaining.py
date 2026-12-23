@@ -329,6 +329,37 @@ def test_router_mount_validation_and_duplicate(app_factory):
 
 
 @pytest.mark.asyncio
+async def test_add_router_alias_mounts_router(app_factory, asgi_client):
+    router = Router()
+
+    @router.get("/ping")
+    async def ping(req, res):
+        await res.send("pong")
+
+    app = app_factory()
+    app.add_router("/alias", router)
+    result = await asgi_client(app, path="/alias/ping")
+    assert result["status"] == 200
+    assert result["body"] == b"pong"
+
+
+@pytest.mark.asyncio
+async def test_trailing_slash_alias_on_app(app_factory, asgi_client):
+    app = app_factory()
+
+    @app.get("/ping")
+    async def ping(req, res):
+        await res.send("pong")
+
+    @app.get("/items/{item_id:int}")
+    async def item(req, res):
+        await res.send(str(req.params["item_id"]))
+
+    assert (await asgi_client(app, path="/ping/"))["body"] == b"pong"
+    assert (await asgi_client(app, path="/items/7/"))["body"] == b"7"
+
+
+@pytest.mark.asyncio
 async def test_router_root_mount_and_prefix_forms(app_factory, asgi_client):
     router = Router()
 
@@ -454,7 +485,9 @@ async def test_pydantic_cached_dispatch_with_app_slot(app_factory, asgi_client):
         headers={"Content-Type": "application/json"}, body=b'{"name":"x"}',
     )
     assert first["body"] == second["body"] == b'{"name":"x"}'
-    assert calls == ["x"]
+    assert calls == ["x", "x"]
+    assert "x-flameo-cache" not in first["headers"]
+    assert "x-flameo-cache" not in second["headers"]
 
 
 def test_router_cache_mount_and_docs_edges(app_factory):

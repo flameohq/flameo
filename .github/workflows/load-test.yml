@@ -1,0 +1,110 @@
+name: Load Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: "Seconds per scenario"
+        required: true
+        default: "30"
+      connections:
+        description: "Concurrent connections"
+        required: true
+        default: "300"
+      threads:
+        description: "wrk threads"
+        required: true
+        default: "2"
+      warmup:
+        description: "Warmup seconds per scenario"
+        required: true
+        default: "3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: load-test
+  cancel-in-progress: false
+
+jobs:
+  load-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PYTHONUNBUFFERED: "1"
+      BENCH_PG_HOST: 127.0.0.1
+      BENCH_PG_PORT: "5432"
+      BENCH_PG_USER: bench
+      BENCH_PG_PASSWORD: bench
+      BENCH_PG_DATABASE: bench
+      DURATION: ${{ github.event.inputs.duration || '30' }}
+      CONNECTIONS: ${{ github.event.inputs.connections || '300' }}
+      THREADS: ${{ github.event.inputs.threads || '2' }}
+      WARMUP: ${{ github.event.inputs.warmup || '3' }}
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: bench
+          POSTGRES_PASSWORD: bench
+          POSTGRES_DB: bench
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U bench -d bench"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install system load generator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wrk
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[test,postgres,templates]"
+          python -m pip install -r benchmarks/requirements.txt
+
+      - name: Run framework unit tests
+        run: python -m pytest tests/ -q
+
+      - name: Seed PostgreSQL
+        run: python -m benchmarks.seed
+
+      - name: Smoke-check every framework and endpoint
+        run: python -m benchmarks.run --smoke
+
+      - name: Run load tests
+        run: |
+          python -m benchmarks.run \
+            --duration "$DURATION" \
+            --connections "$CONNECTIONS" \
+            --threads "$THREADS" \
+            --warmup "$WARMUP"
+
+      - name: Publish results table to job summary
+        if: always()
+        run: |
+          if [ -f benchmarks/results/summary.md ]; then
+            cat benchmarks/results/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No benchmark summary was generated." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-test-results
+          path: benchmarks/results/
+          if-no-files-found: warn

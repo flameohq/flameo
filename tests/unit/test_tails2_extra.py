@@ -60,26 +60,12 @@ def test_decode_session_returns_none_when_b64_raises():
     assert _decode_session("long-enough-secret-for-tests", "a.a", 60) is None
 
 
-def test_resolve_safe_path_falls_back_when_no_user_frame(monkeypatch):
+def test_static_resolution_rejects_encoded_and_parent_paths(tmp_path):
     import flameo.cycles as cycles
 
-    frames = [
-        SimpleNamespace(filename="tests/unit/test_x.py"),
-        SimpleNamespace(filename="/app/flameo/cycles.py"),
-        SimpleNamespace(filename=""),
-        SimpleNamespace(filename="/app/flameo/flameo.py"),
-    ]
-    monkeypatch.setattr(cycles.inspect, "stack", lambda: frames)
-    out = cycles._resolve_safe_path("a.txt")
-    assert out[0].endswith("a.txt")
-
-
-def test_resolve_safe_path_falls_back_when_stack_raises(monkeypatch):
-    import flameo.cycles as cycles
-
-    def boom():
-        raise RuntimeError("no stack")
-
-    monkeypatch.setattr(cycles.inspect, "stack", boom)
-    out = cycles._resolve_safe_path("a.txt")
-    assert out[0].endswith("a.txt")
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.txt").write_text("ok", encoding="utf-8")
+    assert cycles._resolve_static_file(str(root), "a.txt")[3] is None
+    assert cycles._resolve_static_file(str(root), "../a.txt")[3] == "invalid"
+    assert cycles._resolve_static_file(str(root), "..\\a.txt")[3] == "invalid"

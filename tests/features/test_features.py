@@ -404,18 +404,21 @@ async def test_file_upload_can_be_moved_to_application_storage(app_factory, asgi
     assert list(monkeypatch_dir.iterdir()) == []
 
 
+async def _finish_task():
+    return None
+
+
 @pytest.mark.asyncio
-async def test_response_finish_callbacks_run_after_response(app_factory, asgi_client):
+async def test_response_finish_publishes_before_response(app_factory, asgi_client, fake_task_broker):
     app = app_factory()
-    finished = asyncio.Event()
+    app._task_broker__ = fake_task_broker
 
     @app.get("/finish")
     async def finish(req, res):
-        async def cleanup():
-            finished.set()
-        res.finish(cleanup)
+        res.finish(_finish_task)
         await res.send("done")
 
     response = await asgi_client(app, path="/finish")
     assert response["body"] == b"done"
-    await asyncio.wait_for(finished.wait(), timeout=0.2)
+    assert len(fake_task_broker.published) == 1
+    assert fake_task_broker.published[0]["event"] == "background_event"

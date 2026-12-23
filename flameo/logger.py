@@ -18,7 +18,37 @@ from typing import Optional
 _MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MiB
 
 
-def _writer_process_main(log_dir_str: str, queue: "mp.Queue", max_bytes: int = _MAX_LOG_BYTES) -> None:
+def _spawn_context():
+    get_context = getattr(mp, "get_context", None)
+    if get_context is None:
+        return None
+    try:
+        return get_context("spawn")
+    except (TypeError, ValueError):
+        return None
+
+
+def _new_mp_queue():
+    ctx = _spawn_context()
+    if ctx is not None and hasattr(ctx, "Queue"):
+        return ctx.Queue()
+    return mp.Queue()
+
+
+def _new_mp_process(**kwargs):
+    ctx = _spawn_context()
+    if ctx is not None:
+        return ctx.Process(**kwargs)
+    try:
+        fallback = mp.get_context()
+    except (AttributeError, TypeError, ValueError):
+        fallback = None
+    if fallback is not None:
+        return fallback.Process(**kwargs)
+    return mp.Process(**kwargs)
+
+
+def _writer_process_main(log_dir_str: str, queue: "mp.Queue", max_bytes: int = _MAX_LOG_BYTES, file_suffix: str = "") -> None:
     """Entry point for the log writer child process.
 
     Shutdown semantics:
@@ -52,7 +82,7 @@ def _writer_process_main(log_dir_str: str, queue: "mp.Queue", max_bytes: int = _
         ``flameo-YYYY-MM-DD.log``. Every rollover adds one:
         ``flameo-YYYY-MM-DD-1.log``, ``flameo-YYYY-MM-DD-2.log``, ...
         """
-        stem = f"flameo-{day.isoformat()}"
+        stem = f"flameo-{day.isoformat()}{file_suffix}"
         if index:
             stem = f"{stem}-{index}"
         return log_dir / f"{stem}.log"
@@ -64,7 +94,7 @@ def _writer_process_main(log_dir_str: str, queue: "mp.Queue", max_bytes: int = _
         of that day instead of appending back into an older one.
         """
         best = 0
-        prefix = f"flameo-{day.isoformat()}"
+        prefix = f"flameo-{day.isoformat()}{file_suffix}"
         try:
             entries = os.listdir(log_dir)
         except OSError:
@@ -240,6 +270,7 @@ class FlameoLogger:
         # create the default folder even when the user asked for a
         # custom ``log_dir``.
         self._logs_dir = _resolve_log_dir(log_dir)
+        self._file_suffix = ""
         # Size at which the writer rolls over to the next numbered file.
         self._max_log_bytes = max(1, int(max_log_bytes))
 
@@ -253,7 +284,7 @@ class FlameoLogger:
         # Bridge -> writer process. multiprocessing.Queue uses an OS
         # pipe under the hood; the bridge is the only producer on this
         # end.
-        self._mp_queue: "mp.Queue" = mp.Queue()
+        self._mp_queue: "mp.Queue" = _new_mp_queue()
         # Guards ``_mp_queue`` swaps -- ``set_log_dir`` replaces the
         # queue so the next writer starts on a clean pipe.
         self._mp_queue_lock = threading.Lock()
@@ -313,10 +344,23 @@ class FlameoLogger:
             # would make the next writer die on its first ``get()``.
             with self._mp_queue_lock:
                 old_queue = self._mp_queue
-                self._mp_queue = mp.Queue()
+                self._mp_queue = _new_mp_queue()
 
         self._shutdown_writer(proc, old_queue)
         return new_dir
+
+    def set_file_suffix(self, suffix: str) -> str:
+        suffix = str(suffix or "")
+        with self._writer_lock:
+            self._file_suffix = suffix
+            proc = self._writer_proc
+            self._writer_proc = None
+            with self._mp_queue_lock:
+                old_queue = self._mp_queue
+                self._mp_queue = _new_mp_queue()
+
+        self._shutdown_writer(proc, old_queue)
+        return suffix
 
     def set_max_log_bytes(self, size: int) -> int:
         """Set the size (bytes) at which a log file rolls over.
@@ -333,7 +377,7 @@ class FlameoLogger:
             self._writer_proc = None
             with self._mp_queue_lock:
                 old_queue = self._mp_queue
-                self._mp_queue = mp.Queue()
+                self._mp_queue = _new_mp_queue()
 
         self._shutdown_writer(proc, old_queue)
         return new_size
@@ -467,12 +511,11 @@ class FlameoLogger:
         with self._writer_lock:
             if self._writer_proc is not None and self._writer_proc.is_alive():
                 return
-            ctx = mp.get_context()  # default; works on win + linux
             with self._mp_queue_lock:
                 queue = self._mp_queue
-            self._writer_proc = ctx.Process(
+            self._writer_proc = _new_mp_process(
                 target=_writer_process_main,
-                args=(str(self._logs_dir), queue, self._max_log_bytes),
+                args=(str(self._logs_dir), queue, self._max_log_bytes, self._file_suffix),
                 name="flameo-logger-writer",
                 daemon=True,
             )
@@ -643,6 +686,11 @@ def set_log_dir(directory) -> pathlib.Path:
     ``log_dir``. Returns the new :class:`~pathlib.Path`.
     """
     return logger.set_log_dir(directory)
+
+
+def set_log_file_suffix(suffix: str) -> str:
+    """Add a suffix to log filenames (used for per-worker PID files)."""
+    return logger.set_file_suffix(suffix)
 
 
 def set_max_log_bytes(size: int) -> int:

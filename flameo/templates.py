@@ -134,7 +134,9 @@ def build_environment(directory: str, filters=None):
     _last_template_filter_map.update(pairs)
 
     try:
-        from jinja2 import Environment, FileSystemLoader, select_autoescape
+        from jinja2 import (
+            Environment, FileSystemLoader, TemplateNotFound, select_autoescape,
+        )
     except ImportError as e:
         raise ImportError(
             "[flameo] use_template() requires jinja2, but it is not installed.\n"
@@ -142,9 +144,51 @@ def build_environment(directory: str, filters=None):
             "    pip install jinja2\n"
         ) from e
 
+    raw_directories = (
+        list(directory) if isinstance(directory, (list, tuple)) else [directory]
+    )
+    canonical_roots = tuple(
+        os.path.realpath(os.fspath(item)) for item in raw_directories
+    )
+
+    def _within_roots(path: str) -> bool:
+        try:
+            path_norm = os.path.normcase(os.path.abspath(path))
+        except (OSError, ValueError):
+            return False
+        for root in canonical_roots:
+            try:
+                root_norm = os.path.normcase(os.path.abspath(root))
+                if os.path.commonpath([root_norm, path_norm]) == root_norm:
+                    return True
+            except (OSError, ValueError):
+                continue
+        return False
+
+    class _ContainedFileSystemLoader(FileSystemLoader):
+        def get_source(self, environment, template):
+            if not isinstance(template, str) or "\x00" in template:
+                raise TemplateNotFound(template)
+            pieces = [p for p in re.split(r"[\\/]+", template) if p and p != "."]
+            if (
+                ".." in pieces
+                or os.path.isabs(template)
+                or os.path.splitdrive(template)[0]
+                or template.startswith(("/", "\\"))
+            ):
+                raise TemplateNotFound(template)
+            source = super().get_source(environment, template)
+            try:
+                resolved = os.path.realpath(source[1])
+            except (OSError, ValueError):
+                raise TemplateNotFound(template)
+            if not _within_roots(resolved):
+                raise TemplateNotFound(template)
+            return source
+
     enable_async = any(is_async_callable(fn) for _, fn in pairs)
     env = Environment(
-        loader=FileSystemLoader(directory),
+        loader=_ContainedFileSystemLoader(canonical_roots),
         autoescape=select_autoescape(["html", "xml"]),
         enable_async=enable_async,
     )

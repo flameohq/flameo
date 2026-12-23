@@ -142,28 +142,10 @@ async def test_start_returns_early_when_temp_dir_cannot_be_created(
 # cycles (low-hanging lines)
 # --------------------------------------------------------------------------
 
-def test_resolve_safe_path_skips_frames_without_a_filename(monkeypatch, tmp_path):
-    sub = tmp_path / "sub"
-    sub.mkdir()
-    target = sub / "file.txt"
-    target.write_text("hi", encoding="utf-8")
-    caller = tmp_path / "handler.py"
-    caller.write_text("x", encoding="utf-8")
-
-    def fake_stack():
-        return [
-            SimpleNamespace(filename=__file__),
-            SimpleNamespace(filename=""),
-            SimpleNamespace(filename=str(caller)),
-        ]
-
-    monkeypatch.setattr(cycles.inspect, "stack", fake_stack)
-
-    resolved, caller_dir, err = cycles._resolve_safe_path("sub/file.txt")
-
-    assert err is None
-    assert resolved == str(target)
-    assert caller_dir == str(tmp_path)
+def test_sanitize_filename_strips_path_components():
+    assert cycles._sanitize_filename("../secret.txt") == "secret.txt"
+    assert cycles._sanitize_filename("..\\secret.txt") == "secret.txt"
+    assert cycles._sanitize_filename("..") == "download"
 
 
 def test_response_header_coerces_plain_values_to_str():

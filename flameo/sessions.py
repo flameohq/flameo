@@ -4,11 +4,14 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import time
 from typing import Any, Dict, Optional
 
 
 _SESSION_COOKIE_NAME = "session"
+_MAX_SESSION_COOKIE_LENGTH = 8192
+_TS_PREFIX_RE = re.compile(rb'^\{"ts":(-?\d+),')
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -48,6 +51,8 @@ def _decode_session(secret_key: str, cookie_value: str,
     """
     if not cookie_value or "." not in cookie_value:
         return None
+    if len(cookie_value) > _MAX_SESSION_COOKIE_LENGTH:
+        return None
     payload_b64, _, sig_b64 = cookie_value.rpartition(".")
     if not payload_b64 or not sig_b64:
         return None
@@ -58,22 +63,28 @@ def _decode_session(secret_key: str, cookie_value: str,
     except Exception:
         return None
 
+    # Verify the HMAC before parsing the JSON body. The encoder always
+    # writes {"ts":<int>,...} first, so the timestamp can be extracted
+    # from the raw bytes with a bounded regex match.
+    match = _TS_PREFIX_RE.match(payload)
+    if match is None:
+        return None
+    ts = int(match.group(1))
+    expected = _sign(secret_key, payload_b64, ts)
+    # Constant-time compare so the verification cost doesn't leak which
+    # byte failed the match.
+    if not hmac.compare_digest(sig, expected):
+        return None
+
     try:
         obj = json.loads(payload.decode("utf-8"))
     except Exception:
         return None
 
-    if not isinstance(obj, dict):
+    if not isinstance(obj, dict) or obj.get("ts") != ts:
         return None
-    ts = obj.get("ts")
     data = obj.get("data")
-    if not isinstance(ts, int) or not isinstance(data, dict):
-        return None
-
-    expected = _sign(secret_key, payload_b64, ts)
-    # Constant-time compare so the verification cost doesn't leak which
-    # byte failed the match.
-    if not hmac.compare_digest(sig, expected):
+    if not isinstance(data, dict):
         return None
 
     if max_age is not None and max_age > 0:

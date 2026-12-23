@@ -8,6 +8,10 @@ from types import SimpleNamespace
 import pytest
 
 import flameo.cycles as cycles
+async def _noop_task():
+    return None
+
+
 from flameo.cycles import (
     ConverterRegistry,
     Request,
@@ -17,16 +21,15 @@ from flameo.cycles import (
     _drain_finishers,
     _extract_files_from_form_fields,
     _is_fresh,
+    _json_default,
+    _json_dumps,
     _looks_like_file_path,
     _media_matches,
     _mime_for,
     _normalize_headers,
-    _orjson_default,
-    _orjson_dumps_fast,
     _parse_accept,
     _parse_cookie_header,
     _parse_range_header,
-    _resolve_safe_path,
     _response_header,
     _strip_port,
     _to_bool,
@@ -168,107 +171,11 @@ class HeaderBag:
 
 
 def patch_safe_path(monkeypatch, path):
-    monkeypatch.setattr(
-        cycles,
-        "_resolve_safe_path",
-        lambda _p: (str(path), str(path.parent), None),
-    )
+    async def fake_safe_resolve(res, _path, *, caller_label):
+        handle = open(path, "rb")
+        return str(path), handle, path.stat().st_size, None
 
-
-def test_resolve_safe_path_success_cache_and_errors(tmp_path, monkeypatch):
-    handler = tmp_path / "handler.py"
-    handler.write_text("", encoding="utf-8")
-    monkeypatch.setattr(
-        cycles.inspect,
-        "stack",
-        lambda: [
-            SimpleNamespace(filename=str(handler)),
-            SimpleNamespace(filename=str(handler)),
-        ],
-    )
-    target = tmp_path / "sub" / "file.txt"
-    target.parent.mkdir()
-    target.write_text("hi", encoding="utf-8")
-
-    assert _resolve_safe_path("sub/file.txt") == (str(target), str(tmp_path), None)
-    assert _resolve_safe_path("sub/file.txt") == (str(target), str(tmp_path), None)
-    target.unlink()
-    assert _resolve_safe_path("sub/file.txt")[2] == "not_found"
-
-    local = tmp_path / "local.txt"
-    local.write_text("x", encoding="utf-8")
-    assert _resolve_safe_path("local.txt")[2] == "same_dir"
-    assert _resolve_safe_path("../outside.txt")[2] == "escape"
-    assert _resolve_safe_path("sub/missing.txt")[2] == "not_found"
-
-
-def test_resolve_safe_path_commonpath_failure_and_cache_eviction(tmp_path, monkeypatch):
-    handler = tmp_path / "handler.py"
-    handler.write_text("", encoding="utf-8")
-    monkeypatch.setattr(
-        cycles.inspect,
-        "stack",
-        lambda: [
-            SimpleNamespace(filename=str(handler)),
-            SimpleNamespace(filename=str(handler)),
-        ],
-    )
-    monkeypatch.setattr(
-        cycles.os.path,
-        "commonpath",
-        lambda _paths: (_ for _ in ()).throw(ValueError("different drive")),
-    )
-    assert _resolve_safe_path("sub/file.txt")[2] == "escape"
-
-    monkeypatch.undo()
-    handler.write_text("", encoding="utf-8")
-    monkeypatch.setattr(
-        cycles.inspect,
-        "stack",
-        lambda: [
-            SimpleNamespace(filename=str(handler)),
-            SimpleNamespace(filename=str(handler)),
-        ],
-    )
-    target = tmp_path / "sub" / "cached.txt"
-    target.parent.mkdir(exist_ok=True)
-    target.write_text("y", encoding="utf-8")
-    cache = cycles._PATH_CHECK_CACHE
-    cache.clear()
-    for index in range(cycles._PATH_CHECK_CACHE_MAX):
-        cache[("filler", str(index))] = (str(target), str(tmp_path))
-    assert _resolve_safe_path("sub/cached.txt")[2] is None
-    assert len(cache) == cycles._PATH_CHECK_CACHE_MAX
-    assert ("filler", "0") not in cache
-    cache.clear()
-
-
-def test_resolve_safe_path_introspection_fallbacks(tmp_path, monkeypatch):
-    handler = tmp_path / "handler.py"
-    handler.write_text("", encoding="utf-8")
-    target = tmp_path / "sub" / "file.txt"
-    target.parent.mkdir()
-    target.write_text("hi", encoding="utf-8")
-    monkeypatch.setattr(
-        cycles.inspect,
-        "stack",
-        lambda: [
-            SimpleNamespace(filename=""),
-            SimpleNamespace(filename=cycles.__file__),
-            SimpleNamespace(filename=str(handler)),
-        ],
-    )
-    assert _resolve_safe_path("sub/file.txt")[2] is None
-
-    cycles._PATH_CHECK_CACHE.clear()
-    monkeypatch.setattr(
-        cycles.inspect,
-        "stack",
-        lambda: (_ for _ in ()).throw(RuntimeError("no stack")),
-    )
-    result = _resolve_safe_path("file.txt")
-    assert len(result) == 3
-    cycles._PATH_CHECK_CACHE.clear()
+    monkeypatch.setattr(cycles, "_safe_resolve_for_file", fake_safe_resolve)
 
 
 def test_normalize_headers_shapes_and_decoders():
@@ -694,6 +601,10 @@ def test_request_parse_body_content_types(tmp_path, monkeypatch):
     assert request_with_body(b"\xef\xbb\xbf", "application/json").parse_body() == ({}, {})
     with pytest.raises(ValueError):
         request_with_body(b"{bad", "application/json").parse_body()
+    with pytest.raises(ValueError):
+        request_with_body(b'"\xff"', "application/json").parse_body()
+    with pytest.raises(ValueError):
+        request_with_body(b"[" * 100000 + b"]" * 100000, "application/json").parse_body()
 
     fields, files = request_with_body(
         b"title=hi&photo=C%3A%5Cfakepath%5Ca.png",
@@ -952,8 +863,9 @@ async def test_drain_finishers_runtime_error_branch(monkeypatch):
     assert res._finishers__ == []
 
 
-def test_response_lazy_attributes_status_and_finish(app_factory):
+def test_response_lazy_attributes_status_and_finish(app_factory, fake_task_broker):
     app = app_factory()
+    app._task_broker__ = fake_task_broker
     req = make_request()
     res = Response(None, app=app, req=req)
     assert req._res is res
@@ -970,8 +882,8 @@ def test_response_lazy_attributes_status_and_finish(app_factory):
 
     with pytest.raises(TypeError):
         res.finish(123)
-    assert res.finish(lambda: None) is res
-    assert res.after(lambda: None) is res
+    assert res.finish(_noop_task) is res
+    assert res.after(_noop_task) is res
 
     assert res.status(201) is res
     assert res._status == 201
@@ -1287,7 +1199,11 @@ async def test_use_template_globals_merged_on_render(app_factory, tmp_path):
     assert rsgi_res._body == b"Hello, rsgi!"
 
 
-def test_orjson_default_and_numpy_serialization(app_factory):
+def test_json_default_and_numpy_serialization(app_factory):
+    import dataclasses
+    import datetime as dt
+    import uuid
+
     class Plain:
         def __init__(self):
             self.value = 3
@@ -1295,17 +1211,48 @@ def test_orjson_default_and_numpy_serialization(app_factory):
     class Slotted:
         __slots__ = ()
 
-    assert _orjson_default(Plain()) == {"value": 3}
-    assert isinstance(_orjson_default(Slotted()), str)
+    @dataclasses.dataclass
+    class Point:
+        x: int
+        y: int
+
+    @dataclasses.dataclass(slots=True)
+    class SlotPoint:
+        x: int
+
+    assert _json_default(Plain()) == {"value": 3}
+    assert isinstance(_json_default(Slotted()), str)
+    assert _json_default(Point(1, 2)) == {"x": 1, "y": 2}
+    assert _json_default(SlotPoint(3)) == {"x": 3}
+    assert _json_default(dt.datetime(2026, 1, 2, 3, 4, 5)) == "2026-01-02T03:04:05"
+    assert _json_default(dt.date(2026, 1, 2)) == "2026-01-02"
+    assert _json_default(dt.time(3, 4, 5)) == "03:04:05"
+    uid = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    assert _json_default(uid) == str(uid)
+    assert json.loads(_json_dumps(Point(1, 2))) == {"x": 1, "y": 2}
+    assert json.loads(_json_dumps({
+        "when": dt.datetime(2026, 1, 2, 3, 4, 5),
+        "id": uid,
+    })) == {"when": "2026-01-02T03:04:05", "id": str(uid)}
 
     np = pytest.importorskip("numpy")
 
-    assert json.loads(_orjson_dumps_fast(np.int64(7))) == 7
+    assert json.loads(_json_dumps(np.int64(7))) == 7
+    assert json.loads(_json_dumps(np.array([1, 2]))) == [1, 2]
+    assert json.loads(_json_dumps(np.array(["2026-01-02"], dtype="datetime64[D]"))) == [
+        "2026-01-02T00:00:00"
+    ]
 
     app = app_factory()
     res, events = make_response(app)
-    asyncio.run(res.json({"plain": Plain(), "numpy": np.int64(5)}))
-    assert json.loads(response_body(events)) == {"plain": {"value": 3}, "numpy": "5"}
+    when = dt.datetime(2026, 1, 2, 3, 4, 5)
+    asyncio.run(res.json({"plain": Plain(), "numpy": np.int64(5), "when": when, "id": uid}))
+    assert json.loads(response_body(events)) == {
+        "plain": {"value": 3},
+        "numpy": 5,
+        "when": "2026-01-02T03:04:05",
+        "id": str(uid),
+    }
 
 
 async def test_response_send_body_cache_compression_and_errors(app_factory):
@@ -1371,7 +1318,7 @@ async def test_response_send_file_and_download_small(app_factory, tmp_path, monk
     headers = header_dict(events)
     assert events[0]["status"] == 200
     assert headers[b"content-type"].startswith(b"text/plain")
-    assert b"inline" in headers[b"content-disposition"]
+    assert headers[b"content-disposition"] == b"old"
     assert headers[b"x-content-type-options"] == b"nosniff"
     assert headers[b"content-length"] == b"11"
     assert response_body(events) == b"hello world"
@@ -1406,30 +1353,35 @@ async def test_response_send_file_and_download_small(app_factory, tmp_path, monk
     assert "filename*=UTF-8''" in disposition
 
 
-@pytest.mark.parametrize(
-    "error,status,fragment",
-    [
-        ("same_dir", 403, b"caller's directory"),
-        ("escape", 403, b"escapes"),
-        ("not_found", 404, b"File not found"),
-    ],
-)
-async def test_response_send_file_errors(app_factory, monkeypatch, error, status, fragment):
+async def test_response_send_file_errors(app_factory, tmp_path):
     app = app_factory()
-    monkeypatch.setattr(
-        cycles,
-        "_resolve_safe_path",
-        lambda path: (path, "", error),
-    )
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    (allowed / "ok.txt").write_text("ok", encoding="utf-8")
+    outside = tmp_path / "secret.txt"
+    outside.write_text("secret", encoding="utf-8")
+
     res, events = make_response(app)
-    await res.sendFile("missing.txt")
-    assert events[0]["status"] == status
-    assert fragment in response_body(events)
+    await res.sendFile(str(allowed / "ok.txt"))
+    assert events[0]["status"] == 403
+    assert b"Access denied" in response_body(events)
 
     download_res, download_events = make_response(app)
-    await download_res.download("missing.txt")
-    assert download_events[0]["status"] == status
-    assert fragment in response_body(download_events)
+    await download_res.download(str(allowed / "ok.txt"))
+    assert download_events[0]["status"] == 403
+
+    app.allow_file_directory([str(allowed)])
+    missing_res, missing_events = make_response(app)
+    await missing_res.sendFile(str(allowed / "missing.txt"))
+    assert missing_events[0]["status"] == 404
+    assert b"File not found" in response_body(missing_events)
+
+    escape_res, escape_events = make_response(app)
+    await escape_res.sendFile(str(outside))
+    assert escape_events[0]["status"] == 403
+    traversal_res, traversal_events = make_response(app)
+    await traversal_res.download(str(allowed / ".." / "secret.txt"))
+    assert traversal_events[0]["status"] == 403
 
 
 async def test_response_send_file_streaming_sizes(app_factory, tmp_path, monkeypatch):
@@ -1452,17 +1404,21 @@ async def test_response_send_file_streaming_sizes(app_factory, tmp_path, monkeyp
 
     small = tmp_path / "large.bin"
     small.write_bytes(b"z" * 10)
-    patch_safe_path(monkeypatch, small)
-    monkeypatch.setattr(cycles.os.path, "getsize", lambda _path: 5 * 1024 * 1024)
+
+    async def fake_large(res, _path, *, caller_label):
+        handle = open(small, "rb")
+        return str(small), handle, 5 * 1024 * 1024, None
+
+    monkeypatch.setattr(cycles, "_safe_resolve_for_file", fake_large)
     large_res, large_events = make_response(app)
     await large_res.sendFile(str(small))
     assert response_body(large_events) == b"z" * 10
 
-    monkeypatch.setattr(
-        cycles.os.path,
-        "getsize",
-        lambda _path: (_ for _ in ()).throw(OSError("gone")),
-    )
+    async def fake_unknown(res, _path, *, caller_label):
+        handle = open(small, "rb")
+        return str(small), handle, None, None
+
+    monkeypatch.setattr(cycles, "_safe_resolve_for_file", fake_unknown)
     unknown_res, unknown_events = make_response(app)
     await unknown_res.sendFile(str(small))
     assert b"content-length" not in header_dict(unknown_events)
@@ -1509,6 +1465,7 @@ async def test_response_send_file_compressed_paths(app_factory, tmp_path, monkey
 
 async def test_rsgi_send_file_and_download(app_factory, tmp_path, monkeypatch):
     app = app_factory()
+    original_safe_resolve = cycles._safe_resolve_for_file
     target = tmp_path / "hello.txt"
     target.write_bytes(b"data")
     patch_safe_path(monkeypatch, target)
@@ -1548,29 +1505,22 @@ async def test_rsgi_send_file_and_download(app_factory, tmp_path, monkeypatch):
     )
     assert "content-length" not in dict(no_length._hdr)
 
-    for error, status, fragment in (
-        ("same_dir", 403, b"caller's directory"),
-        ("escape", 403, b"escapes"),
-        ("not_found", 404, b"File not found"),
-    ):
-        monkeypatch.setattr(
-            cycles,
-            "_resolve_safe_path",
-            lambda path, _error=error: (path, "", _error),
-        )
-        error_res = RSGIResponse(app=app)
-        await error_res.sendFile("missing.txt")
-        assert error_res._status == status
-        assert fragment in error_res._body
+    monkeypatch.setattr(cycles, "_safe_resolve_for_file", original_safe_resolve)
+    denied = RSGIResponse(app=app)
+    await denied.sendFile(str(target))
+    assert denied._status == 403
+    assert b"Access denied" in denied._body
 
-        download_error = RSGIResponse(app=app)
-        await download_error.download("missing.txt")
-        assert download_error._status == status
-        assert fragment in download_error._body
+    app.allow_file_directory([str(tmp_path)])
+    missing = RSGIResponse(app=app)
+    await missing.download(str(tmp_path / "missing.txt"))
+    assert missing._status == 404
+    assert b"File not found" in missing._body
 
 
-def test_rsgi_response_lazy_status_and_finish(app_factory):
+def test_rsgi_response_lazy_status_and_finish(app_factory, fake_task_broker):
     app = app_factory()
+    app._task_broker__ = fake_task_broker
     req = make_request()
     res = RSGIResponse(req=req, app=app)
     assert req._res is res
@@ -1584,7 +1534,7 @@ def test_rsgi_response_lazy_status_and_finish(app_factory):
         res.unknown_attribute
     with pytest.raises(TypeError):
         res.finish(1)
-    assert res.finish(lambda: None) is res
+    assert res.finish(_noop_task) is res
     assert res.status(201) is res
     with pytest.raises(ValueError):
         res.status(-1)
@@ -1825,8 +1775,9 @@ async def test_rsgi_terminal_methods(app_factory, tmp_path):
     assert render_res._body == b"FLAMEO"
 
 
-async def test_rsgi_send_body_cache_and_headers(app_factory):
+async def test_rsgi_send_body_cache_and_headers(app_factory, fake_task_broker):
     app = app_factory()
+    app._task_broker__ = fake_task_broker
     res = RSGIResponse(app=app)
     capture = {}
     res._cache_capture__ = capture
@@ -1849,16 +1800,7 @@ async def test_rsgi_send_body_cache_and_headers(app_factory):
     assert dict(plain._hdr)["content-type"] == "application/json"
     assert dict(plain._hdr)["content-length"] == "7"
 
-    for callable_finish in (True, False):
-        finished = []
-        finisher_res = RSGIResponse(app=app)
-        if callable_finish:
-            finisher_res.finish(lambda: finished.append("sync"))
-        else:
-            async def async_finisher():
-                finished.append("async")
-            finisher_res.finish(async_finisher)
-        await finisher_res.send("x")
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-        assert finished
+    finisher_res = RSGIResponse(app=app)
+    finisher_res.finish(_noop_task)
+    await finisher_res.send("x")
+    assert len(fake_task_broker.published) == 1

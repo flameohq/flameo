@@ -1,15 +1,18 @@
-import asyncio, orjson, re, sys, os, mimetypes, uuid, inspect, functools
+import asyncio, fastsimdjson, re, sys, os, mimetypes, uuid, inspect, functools, stat, contextlib
+import dataclasses
 import heapq
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 import email.utils
 from typing import Any, Dict, Tuple, List, Callable, Optional
-from collections import defaultdict
+from collections import defaultdict, OrderedDict
 from urllib.parse import parse_qs, quote as _url_quote
 from urllib.parse import unquote as _url_unquote
 from http import HTTPStatus as _HTTPStatus
+from .endpoint_cache import _filter_captured_headers
 from .models import DotDict
 from .parser import RequestParser, parse_multipart_body_streaming
 from .templates import build_call_environment, render_template
+from .workers import DEFAULT_TASK_EVENT
 
 MIN_BODY_TO_THREAD = 128*1024
 
@@ -17,6 +20,108 @@ DEFAULT_MAX_BODY = 10*1024*1024
 
 _JSON_CT = b"application/json"
 _TEXT_CT = b"text/plain; charset=utf-8"
+
+
+class PayloadTooLargeError(ValueError):
+    status = 413
+    code = "payload_too_large"
+
+    def __init__(self, max_body):
+        self.max_body = max_body
+        super().__init__(
+            f"Request body exceeds maximum size of {max_body} bytes"
+        )
+
+
+_HEADER_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_COOKIE_VALUE_RE = re.compile(r"^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*$")
+_HEADER_CTL_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+_COOKIE_ATTR_CTL_RE = re.compile(r"[\x00-\x1f\x7f;]")
+
+
+def _sanitize_filename(filename, fallback: str = "download") -> str:
+    if filename is None:
+        return fallback
+    if isinstance(filename, (bytes, bytearray)):
+        text = bytes(filename).decode("latin-1", "replace")
+    else:
+        text = str(filename)
+    text = text.replace("\\", "/").rsplit("/", 1)[-1]
+    safe = "".join(
+        ch for ch in text
+        if ch != '"' and ord(ch) >= 0x20 and ord(ch) != 0x7f
+    )
+    if not safe or safe in (".", ".."):
+        return fallback
+    return safe
+
+
+def _content_disposition(kind: str, filename: str) -> bytes:
+    safe = _sanitize_filename(filename, "download")
+    ascii_fallback = safe.encode("ascii", "replace").decode("ascii")
+    encoded_star = _url_quote(safe, safe="")
+    return (
+        f'{kind}; filename="{ascii_fallback}"; '
+        f"filename*=UTF-8''{encoded_star}"
+    ).encode("latin-1")
+
+
+def _validate_header_name(name):
+    if not isinstance(name, str) or not _HEADER_TOKEN_RE.match(name):
+        raise ValueError(f"[flameo] invalid header name: {name!r}")
+    return name
+
+
+def _validate_header_value(value):
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode("latin-1")
+    elif not isinstance(value, str):
+        value = str(value)
+    if _HEADER_CTL_RE.search(value):
+        raise ValueError(
+            "[flameo] header value contains forbidden control characters"
+        )
+    return value
+
+
+def _validate_cookie_name(name):
+    if not isinstance(name, str) or not _HEADER_TOKEN_RE.match(name):
+        raise ValueError(f"[flameo] invalid cookie name: {name!r}")
+    return name
+
+
+def _validate_cookie_value(value, encode_value=False):
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode("latin-1")
+    elif not isinstance(value, str):
+        value = str(value)
+    if encode_value:
+        return _url_quote(value, safe="")
+    if not _COOKIE_VALUE_RE.match(value):
+        raise ValueError(
+            "[flameo] cookie value contains characters that are not allowed; "
+            "pass encode_value=True to percent-encode it"
+        )
+    return value
+
+
+def _validate_cookie_attr(name, value):
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode("latin-1")
+    else:
+        value = str(value)
+    if _COOKIE_ATTR_CTL_RE.search(value):
+        raise ValueError(f"[flameo] invalid cookie {name} attribute")
+    return value
+
+
+def _same_site_value(value):
+    ss = str(value).lower()
+    if ss not in ("lax", "strict", "none"):
+        raise ValueError(
+            "[flameo] sameSite must be one of 'lax', 'strict', or 'none'"
+        )
+    return "None" if ss == "none" else ss.capitalize()
 
 
 _NP_TUPLE = None
@@ -30,33 +135,32 @@ except ImportError:  # pragma: no cover - numpy is a test-only dependency
     _np = None
 
 
-def _orjson_default(obj):
-    """orjson ``default=`` callback.
-
-    Falls back to ``vars(obj)`` for plain user classes (e.g. a
-    ``MerchantHistory`` produced by ``bind_row_to_model``) so handlers
-    can ``await res.json(await conn.fetch(..., model=MerchantHistory))``
-    without writing a custom encoder. Skips ``__dict__`` access for
-    objects that already expose a dict-like mapping (orjson handles
-    those natively).
-    """
-    # If orjson can't handle it natively and it isn't one of the
-    # numpy abstract types, attempt ``vars(obj)`` — covers any plain
-    # class that stores state on ``self``.
-    try:
-        d = obj.__dict__
-    except AttributeError:
-        # Last-resort: stringify so the response still serializes
-        # instead of raising ``TypeError``.
+def _json_default(obj):
+    """fastsimdjson ``default=`` callback for non-native types."""
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return {
+            f.name: getattr(obj, f.name)
+            for f in dataclasses.fields(obj)
+            if hasattr(obj, f.name)
+        }
+    if isinstance(obj, (datetime, date, time)):
+        return obj.isoformat()
+    if isinstance(obj, uuid.UUID):
         return str(obj)
-    return d
+    if _NP_TUPLE is not None and isinstance(obj, _NP_TUPLE):
+        if isinstance(obj, _np.ndarray):
+            if obj.dtype.kind == "M":
+                return obj.astype("datetime64[us]").tolist()
+            return obj.tolist()
+        return obj.item()
+    try:
+        return obj.__dict__
+    except AttributeError:
+        return str(obj)
 
 
-def _orjson_dumps_fast(data):
-    tup = _NP_TUPLE
-    if tup is not None and isinstance(data, tup):
-        return orjson.dumps(data, option=orjson.OPT_SERIALIZE_NUMPY)
-    return orjson.dumps(data, default=_orjson_default)
+def _json_dumps(data):
+    return fastsimdjson.dumpb(data, default=_json_default)
 
 UUID_RE = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 
@@ -68,331 +172,441 @@ _MISSING = object()
 # for handlers that never read multipart files (the /hello case).
 _FILES_SENTINEL: dict = {}
 
-# Cache for ``_resolve_safe_path`` successful results. Keyed by
-# ``(caller_file, normalized_path)`` — both stable across requests, so
-# the same handler serving the same file repeatedly can skip the
-# ``inspect.stack()`` walk + ``commonpath`` containment check on every
-# call. We only cache the **success** path (``err is None``) so the
-# 404 / same-dir / escape verdicts stay live and a file created after
-# a miss is still served correctly. Bounded to keep memory in check.
-from collections import OrderedDict
-_PATH_CHECK_CACHE: "OrderedDict[Tuple[str, str], Tuple[str, str]]" = OrderedDict()
-_PATH_CHECK_CACHE_MAX = 1024
+# Sentinel used by Response.attachment() to distinguish "not requested"
+# from "attachment requested without a filename".
+_ATTACHMENT_UNSET = object()
 
 
-def _resolve_safe_path(file_path: str):
-    """Resolve a file path against the caller's directory with containment checks.
-    """
-    decoded_path = _url_unquote(file_path or "")
-    normalized_path = os.path.normpath(decoded_path)
+def _path_has_parent_segment(path: str) -> bool:
+    return ".." in re.split(r"[\\/]+", path)
 
-    # Identify the caller. We must skip our own internal frames (this
-    # function itself, the closure that wraps it, and the lazy
-    # ``__getattr__`` that materializes the closure on first access) so
-    # that ``caller_dir`` reflects the user-defined handler that
-    # actually wrote ``res.sendFile(...)``. If introspection fails
-    # (e.g. running under a debugger with stripped frames) fall back to
-    # CWD, which is still bounded below by the containment check.
+
+def _has_dot_segment(path: str) -> bool:
+    for segment in re.split(r"[\\/]+", path):
+        if segment and segment not in (".", "..") and segment.startswith("."):
+            return True
+    return False
+
+
+def _normcase_path(path: str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+
+
+def _is_path_within(path: str, root: str) -> bool:
     try:
-        stack = inspect.stack()
-        caller_file = os.path.abspath(".")
-        for frame_info in stack[1:]:
-            f = frame_info.filename
-            if not f:
-                continue
-            abs_f = os.path.abspath(f)
-            # Skip the framework's own files (cycles.py holds every
-            # frame between us and the user's handler).
-            if abs_f.endswith("cycles.py") or abs_f.endswith("flameo.py"):
-                continue
-            caller_file = abs_f
-            break
-    except Exception:
-        caller_file = os.path.abspath(".")
-    caller_dir = os.path.dirname(os.path.realpath(caller_file))
+        common = os.path.commonpath([
+            _normcase_path(root), _normcase_path(path),
+        ])
+    except (OSError, ValueError):
+        return False
+    return common == _normcase_path(root)
 
-    # Cache lookup is keyed on the *resolved* caller_file (post abspath)
-    # so two callers in the same directory share the same cache row.
-    cache_key = (caller_file, normalized_path)
-    cache = _PATH_CHECK_CACHE
-    if cache_key in cache:
-        cached_path, caller_dir = cache[cache_key]
-        # LRU touch — move to the back so it's the most-recently-used.
-        cache.move_to_end(cache_key)
-        # Re-resolve: a symlink swapped in after the first call must not
-        # reuse a stale containment verdict.
-        resolved_path = os.path.realpath(cached_path)
+
+def _same_path(first: str, second: str) -> bool:
+    return _normcase_path(first) == _normcase_path(second)
+
+
+def _coerce_request_path(file_path) -> Optional[str]:
+    try:
+        raw = os.fspath(file_path)
+    except TypeError:
+        return None
+    if isinstance(raw, (bytes, bytearray)):
         try:
-            if os.path.commonpath([caller_dir, resolved_path]) != caller_dir:
-                return resolved_path, caller_dir, "escape"
-        except ValueError:
-            return resolved_path, caller_dir, "escape"
-        if not os.path.isfile(resolved_path):
-            return resolved_path, caller_dir, "not_found"
-        return resolved_path, caller_dir, None
-
-    # Join first, then resolve ``..`` segments and symlinks, so an escape
-    # via traversal *or* a symlink is caught by the containment test below.
-    resolved_path = os.path.realpath(os.path.join(caller_dir, normalized_path))
-
-    # Containment: ensure the resolved path is *under* caller_dir.
-    # ``commonpath`` raises if the two paths live on different drives
-    # on Windows, which we treat as "escape" too.
+            raw = os.fsdecode(raw)
+        except (UnicodeError, ValueError):
+            return None
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        return None
+    if _path_has_parent_segment(raw):
+        return None
     try:
-        common = os.path.commonpath([caller_dir, resolved_path])
-    except ValueError:
-        return resolved_path, caller_dir, "escape"
-    if common != caller_dir:
-        return resolved_path, caller_dir, "escape"
+        drive, _tail = os.path.splitdrive(raw)
+    except (TypeError, ValueError):
+        return None
+    if drive and not os.path.isabs(raw):
+        return None
+    return raw
 
-    # Same-directory block: we deliberately do NOT serve files that
-    # sit next to the route file. The caller must use a subdirectory.
-    file_dir = os.path.dirname(resolved_path)
-    if file_dir == caller_dir:
-        return resolved_path, caller_dir, "same_dir"
 
-    if not os.path.isfile(resolved_path):
-        return resolved_path, caller_dir, "not_found"
+def _resolve_under_base(raw: str, base: str) -> Optional[str]:
+    try:
+        candidate = raw if os.path.isabs(raw) else os.path.join(base, raw)
+        return os.path.realpath(candidate)
+    except (OSError, ValueError):
+        return None
 
-    # Cache only the success path. Insertion-order tracks recency; we
-    # evict the oldest entry once the cache exceeds the cap.
-    cache[cache_key] = (resolved_path, caller_dir)
-    if len(cache) > _PATH_CHECK_CACHE_MAX:
-        cache.popitem(last=False)
-    return resolved_path, caller_dir, None
+
+def _fd_canonical_path(fd: int) -> Optional[str]:
+    """Return the canonical path backing an open descriptor when possible."""
+    if sys.platform.startswith("linux"):
+        try:
+            path = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            return None
+        if path.endswith(" (deleted)"):
+            return None
+        try:
+            return os.path.realpath(path)
+        except (OSError, ValueError):
+            return None
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            import msvcrt
+
+            handle = msvcrt.get_osfhandle(fd)
+            buf = ctypes.create_unicode_buffer(32768)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            final_path = kernel32.GetFinalPathNameByHandleW
+            final_path.argtypes = [
+                wintypes.HANDLE, wintypes.LPWSTR,
+                wintypes.DWORD, wintypes.DWORD,
+            ]
+            final_path.restype = wintypes.DWORD
+            length = final_path(handle, buf, len(buf), 0)
+            if not length:
+                return None
+            path = buf.value
+            if path.startswith("\\\\?\\UNC\\"):
+                path = "\\\\" + path[8:]
+            elif path.startswith("\\\\?\\"):
+                path = path[4:]
+            return os.path.realpath(path)
+        except Exception:
+            return None
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+            import fcntl
+
+            buf = ctypes.create_string_buffer(4096)
+            if fcntl.fcntl(fd, fcntl.F_GETPATH, buf) != -1:
+                return os.path.realpath(buf.value.decode("utf-8", "surrogateescape"))
+        except Exception:
+            return None
+    return None
+
+
+def _open_validated_file(resolved_path: str, is_allowed):
+    """Open ``resolved_path`` once and verify both the fd and containment.
+
+    Returns ``(file_handle, stat_result, err_token)``. The caller owns and
+    must close ``file_handle`` on success. Error tokens are ``"not_found"``,
+    ``"not_regular"``, or ``"denied"``.
+    """
+    try:
+        preliminary = os.stat(resolved_path)
+    except FileNotFoundError:
+        return None, None, "not_found"
+    except OSError:
+        return None, None, "denied"
+    if not stat.S_ISREG(preliminary.st_mode):
+        return None, None, "not_regular"
+
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(resolved_path, flags)
+    except FileNotFoundError:
+        return None, None, "not_found"
+    except IsADirectoryError:
+        return None, None, "not_regular"
+    except (OSError, ValueError):
+        return None, None, "denied"
+
+    handed_off = False
+    try:
+        try:
+            file_stat = os.fstat(fd)
+        except OSError:
+            return None, None, "denied"
+        if not stat.S_ISREG(file_stat.st_mode):
+            return None, None, "not_regular"
+
+        actual = _fd_canonical_path(fd)
+        if actual is None:
+            actual = _resolve_under_base(resolved_path, os.getcwd())
+        if actual is None or not is_allowed(actual):
+            return None, None, "denied"
+        try:
+            handle = os.fdopen(fd, "rb")
+        except OSError:
+            return None, None, "denied"
+        handed_off = True
+        return handle, file_stat, None
+    finally:
+        if not handed_off:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _app_path_allowed(app, resolved_path: str) -> bool:
+    if app is None:
+        return False
+    for target in getattr(app, "_allowed_file_targets__", ()):
+        if _same_path(resolved_path, target):
+            return True
+    for root in getattr(app, "_allowed_file_dirs__", ()):
+        if _is_path_within(resolved_path, root):
+            return True
+    return False
+
+
+def _resolve_allowed_path(app, file_path):
+    raw = _coerce_request_path(file_path)
+    if raw is None:
+        return None, "invalid"
+    base = getattr(app, "_app_root__", None)
+    if not isinstance(base, str) or not base:
+        base = os.path.realpath(os.getcwd())
+    resolved = _resolve_under_base(raw, base)
+    if resolved is None:
+        return None, "invalid"
+    if not _app_path_allowed(app, resolved):
+        return resolved, "denied"
+    return resolved, None
+
+
+def _resolve_static_file(root: str, rel_path: str, allow_dotfiles: bool = False):
+    """Resolve and open one static request inside ``root``.
+
+    Returns ``(resolved_path, file_handle, stat_result, err_token)``.
+    """
+    if not isinstance(rel_path, str) or "\x00" in rel_path:
+        return None, None, None, "invalid"
+    if _path_has_parent_segment(rel_path):
+        return None, None, None, "invalid"
+    try:
+        drive, _tail = os.path.splitdrive(rel_path)
+    except (TypeError, ValueError):
+        return None, None, None, "invalid"
+    if drive and not os.path.isabs(rel_path):
+        return None, None, None, "invalid"
+    resolved = _resolve_under_base(rel_path, root)
+    if resolved is None:
+        return None, None, None, "invalid"
+    if not _is_path_within(resolved, root):
+        return resolved, None, None, "escape"
+    if not allow_dotfiles:
+        rel_resolved = os.path.relpath(resolved, root)
+        if _has_dot_segment(rel_path) or _has_dot_segment(rel_resolved):
+            return resolved, None, None, "hidden"
+    handle, file_stat, err = _open_validated_file(
+        resolved, lambda path: _is_path_within(path, root),
+    )
+    return resolved, handle, file_stat, err
+
+
+def _has_header(res, name: str) -> bool:
+    if hasattr(res, "_header_map"):
+        header_map = res._header_map
+        if header_map is None:
+            return False
+        return name.lower().encode() in header_map
+    for key, _value in getattr(res, "_hdr", ()):
+        if str(key).lower() == name.lower():
+            return True
+    return False
 
 
 def _make_send_file(app, res):
-    """Build the per-Response ``sendFile`` closure lazily.
-
-    Streams the file in chunks via ASGI ``http.response.body`` events
-    rather than buffering the whole file in memory. The closure is only
-    constructed when a handler actually calls ``res.sendFile(...)`` —
-    see Response.__getattr__ — so the per-request cost (closure cells +
-    ``inspect.stack`` walk) is paid only on routes that need it.
-    """
+    """Build the per-Response ``sendFile`` closure lazily."""
     async def sendFile(file_path, chunk_size=256 * 1024):
-        resolved, file_size, err = await _safe_resolve_for_file(
+        resolved, file_handle, file_size, err = await _safe_resolve_for_file(
             res, file_path, caller_label="sendFile",
         )
         if err is not None:
             return
 
-        
-        mime_type, _ = mimetypes.guess_type(resolved)
-        if not mime_type:
-            # Unknown extension: still render inline as text. ``sendFile``
-            # is "render on browser" semantics, so we *don't* fall back to
-            # ``application/octet-stream`` (which Chrome / Brave /
-            # Firefox treat as "always download" even with
-            # ``Content-Disposition: inline``). ``text/plain; charset=utf-8``
-            # is the safe default — Chrome renders it as a preview pane,
-            # and the explicit charset keeps non-ASCII bytes intact.
-            mime_type = "text/plain; charset=utf-8"
+        try:
+            mime_type, _ = mimetypes.guess_type(resolved)
+            if not mime_type:
+                mime_type = "text/plain; charset=utf-8"
 
-        basename = os.path.basename(resolved) or "file"
-        ascii_fallback = basename.encode("ascii", "replace").decode("ascii")
-        encoded_star = _url_quote(basename, safe="")
-        inline_disposition = (
-            f'inline; filename="{ascii_fallback}"; '
-            f"filename*=UTF-8''{encoded_star}"
-        ).encode("latin-1")
+            basename = os.path.basename(resolved) or "file"
+            attachment = getattr(res, "_attachment__", _ATTACHMENT_UNSET)
+            extra_headers = []
+            if attachment is not _ATTACHMENT_UNSET:
+                attachment_name = attachment or basename
+                extra_headers.append((
+                    b"content-disposition",
+                    _content_disposition("attachment", attachment_name),
+                ))
+            elif not _has_header(res, "content-disposition"):
+                extra_headers.append((
+                    b"content-disposition",
+                    _content_disposition("inline", basename),
+                ))
+            extra_headers.append((b"x-content-type-options", b"nosniff"))
 
-        await res._send_file_streaming(
-            resolved_path=resolved,
-            content_type=mime_type.encode(),
-            status=200,
-            chunk_size=chunk_size,
-            file_size=file_size,
-            extra_headers=(
-                (b"content-disposition", inline_disposition),
-                (b"x-content-type-options", b"nosniff"),
-            ),
-        )
+            await res._send_file_streaming(
+                resolved_path=resolved,
+                content_type=mime_type.encode(),
+                status=200,
+                chunk_size=chunk_size,
+                file_size=file_size,
+                extra_headers=tuple(extra_headers),
+                file_handle=file_handle,
+            )
+        finally:
+            if file_handle is not None:
+                file_handle.close()
 
     return sendFile
 
 
 def _make_download(app, res, default_filename: Optional[str] = None):
-    """Build the per-Response ``download`` closure lazily.
-    """
+    """Build the per-Response ``download`` closure lazily."""
     async def download(file_path, filename=None, chunk_size=256 * 1024):
-        resolved, file_size, err = await _safe_resolve_for_file(
+        resolved, file_handle, file_size, err = await _safe_resolve_for_file(
             res, file_path, caller_label="download",
         )
         if err is not None:
             return
 
-        if not filename:
-            filename = os.path.basename(resolved) or default_filename or "download"
+        try:
+            fallback = os.path.basename(resolved) or default_filename or "download"
+            if not filename:
+                filename = fallback
+            else:
+                filename = _sanitize_filename(filename, fallback)
 
-        ascii_fallback = filename.encode("ascii", "replace").decode("ascii")
-        encoded_star = _url_quote(filename, safe="")
-        disposition = (
-            f'attachment; filename="{ascii_fallback}"; '
-            f"filename*=UTF-8''{encoded_star}"
-        )
+            disposition = _content_disposition("attachment", filename)
 
-        await res._send_file_streaming(
-            resolved_path=resolved,
-            content_type=b"application/octet-stream",
-            status=200,
-            chunk_size=chunk_size,
-            file_size=file_size,
-            extra_headers=((b"content-disposition", disposition.encode("latin-1")),),
-        )
+            await res._send_file_streaming(
+                resolved_path=resolved,
+                content_type=b"application/octet-stream",
+                status=200,
+                chunk_size=chunk_size,
+                file_size=file_size,
+                extra_headers=(
+                    (b"content-disposition", disposition),
+                    (b"x-content-type-options", b"nosniff"),
+                ),
+                file_handle=file_handle,
+            )
+        finally:
+            if file_handle is not None:
+                file_handle.close()
 
     return download
 
 
 async def _safe_resolve_for_file(res, file_path: str, *, caller_label: str):
-    """Shared path-safety + size-probe for ``sendFile`` and ``download``.
+    """Authorize, open, and size a file for ``sendFile`` and ``download``."""
+    app = getattr(res, "_app", None)
+    resolved_path, err = _resolve_allowed_path(app, file_path)
+    if err is not None:
+        await res.send("Access denied", status=403)
+        return resolved_path, None, None, err
 
-    Returns ``(resolved_path, file_size, err_token)``:
-      * ``err_token`` is one of ``"same_dir"``, ``"escape"``, ``"not_found"``.
-        When set, the helper has already written the corresponding 403/404
-        response on ``res`` and the caller should just ``return``.
-      * On success ``err_token`` is ``None`` and ``file_size`` may be
-        ``None`` if ``os.path.getsize`` failed (the streaming code treats
-        that as "unknown" and skips Content-Length).
+    file_handle, file_stat, open_err = _open_validated_file(
+        resolved_path,
+        lambda path: _app_path_allowed(app, path),
+    )
+    if open_err == "not_found":
+        await res.send("File not found", status=404)
+        return resolved_path, None, None, open_err
+    if open_err is not None:
+        await res.send("Access denied", status=403)
+        return resolved_path, None, None, open_err
+    return resolved_path, file_handle, file_stat.st_size, None
 
-    Both ASGI ``Response.sendFile``/``download`` and the RSGI equivalents
-    go through this same skeleton, so a path-safety or error-message
-    fix is guaranteed to apply to all four entry points at once.
-    """
-    resolved_path, _caller_dir, err = _resolve_safe_path(file_path)
-    if err == "same_dir":
-        await res.send(
-            f"Access denied: {caller_label}() does not serve files from the caller's directory.",
-            status=403,
-        )
-        return resolved_path, None, err
-    if err == "escape":
-        await res.send("Access denied: path escapes the caller's directory.", status=403)
-        return resolved_path, None, err
-    if err == "not_found":
-        await res.send(f"File not found: {file_path}", status=404)
-        return resolved_path, None, err
 
-    try:
-        file_size = os.path.getsize(resolved_path)
-    except OSError:
-        file_size = None
-    return resolved_path, file_size, None
 
 
 def _read_whole_file(resolved_path: str) -> bytes:
-    """Blocking read of an entire file into a bytes object.
-
-    Used by ``_send_file_streaming`` for tiny files (size < 64 KiB) where
-    the per-chunk executor hop + chunked-transfer framing overhead exceeds
-    the cost of one ``read()`` + one ``http.response.body`` event. Lives
-    outside the coroutine so ``run_in_executor`` schedules it on a worker
-    thread rather than holding the event loop for a blocking syscall.
-
-    Reads in binary mode so CRLF translation isn't silently applied on
-    Windows (text mode would corrupt binary assets like images).
-    """
+    """Blocking read of a file path (kept for streaming fallbacks/tests)."""
     with open(resolved_path, "rb") as f:
         return f.read()
 
 
-def _make_rsgi_send_file(res):
-    """Lazy builder for ``RSGIResponse.sendFile``.
+def _read_open_file(file_handle) -> bytes:
+    return file_handle.read()
 
-    RSGI returns one complete ``response_bytes`` payload rather than a
-    streaming channel, so the file is read once on an executor thread and
-    placed directly in that final response buffer.
-    """
+
+def _make_rsgi_send_file(res):
+    """Lazy builder for ``RSGIResponse.sendFile``."""
     async def sendFile(file_path, chunk_size=256 * 1024):
-        resolved, file_size, err = await _safe_resolve_for_file(
+        resolved, file_handle, file_size, err = await _safe_resolve_for_file(
             res, file_path, caller_label="sendFile",
         )
         if err is not None:
             return
 
-        mime_type, _ = mimetypes.guess_type(resolved)
-        if not mime_type:
-            # Unknown extension: still render inline as text. ``sendFile``
-            # is "render on browser" semantics, so we *don't* fall back to
-            # ``application/octet-stream`` (which Chrome / Brave /
-            # Firefox treat as "always download" even with
-            # ``Content-Disposition: inline``). ``text/plain; charset=utf-8``
-            # is the safe default — Chrome renders it as a preview pane,
-            # and the explicit charset keeps non-ASCII bytes intact.
-            mime_type = "text/plain; charset=utf-8"
+        try:
+            mime_type, _ = mimetypes.guess_type(resolved)
+            if not mime_type:
+                mime_type = "text/plain; charset=utf-8"
 
-        basename = os.path.basename(resolved) or "file"
-        ascii_fallback = basename.encode("ascii", "replace").decode("ascii")
-        encoded_star = _url_quote(basename, safe="")
-        inline_disposition = (
-            f'inline; filename="{ascii_fallback}"; '
-            f"filename*=UTF-8''{encoded_star}"
-        )
+            basename = os.path.basename(resolved) or "file"
+            attachment = getattr(res, "_attachment__", _ATTACHMENT_UNSET)
+            extra_headers = []
+            if attachment is not _ATTACHMENT_UNSET:
+                attachment_name = attachment or basename
+                extra_headers.append((
+                    b"content-disposition",
+                    _content_disposition("attachment", attachment_name),
+                ))
+            elif not _has_header(res, "content-disposition"):
+                extra_headers.append((
+                    b"content-disposition",
+                    _content_disposition("inline", basename),
+                ))
+            extra_headers.append((b"x-content-type-options", b"nosniff"))
 
-        loop = asyncio.get_running_loop()
-        # RSGI returns a single response_bytes payload, so use one executor
-        # hop to read the final body instead of one hop per chunk followed by
-        # a full-body join (which temporarily duplicates the payload).
-        body = await loop.run_in_executor(None, _read_whole_file, resolved)
-        total = len(body)
-
-        res._body = body
-        res._status = 200
-        # Replace headers wholesale — the user may have called
-        # setHeader() before sendFile(), but sendFile owns the
-        # content-type/content-length pair plus the inline-disposition
-        # + nosniff hints that keep Chrome/Brave from auto-downloading
-        # text/html, text/plain, application/json, image/svg+xml, etc.
-        res._hdr = [
-            ("content-type", mime_type),
-            ("content-length", str(total)),
-            ("content-disposition", inline_disposition),
-            ("x-content-type-options", "nosniff"),
-        ]
-        res._sent = True
+            await res._send_file_streaming(
+                resolved_path=resolved,
+                content_type=mime_type.encode(),
+                status=200,
+                chunk_size=chunk_size,
+                file_size=file_size,
+                extra_headers=tuple(extra_headers),
+                file_handle=file_handle,
+            )
+        finally:
+            if file_handle is not None:
+                file_handle.close()
 
     return sendFile
 
 
 def _make_rsgi_download(res, default_filename: Optional[str] = None):
-    """Lazy builder for ``RSGIResponse.download``.
-
-    Reads the file once on an executor thread and emits the complete body
-    with a ``Content-Disposition`` header (RFC 5987 ``filename*`` for
-    non-ASCII).
-    """
+    """Lazy builder for ``RSGIResponse.download``."""
     async def download(file_path, filename=None, chunk_size=256 * 1024):
-        resolved, file_size, err = await _safe_resolve_for_file(
+        resolved, file_handle, file_size, err = await _safe_resolve_for_file(
             res, file_path, caller_label="download",
         )
         if err is not None:
             return
 
-        if not filename:
-            filename = os.path.basename(resolved) or default_filename or "download"
+        try:
+            fallback = os.path.basename(resolved) or default_filename or "download"
+            if not filename:
+                filename = fallback
+            else:
+                filename = _sanitize_filename(filename, fallback)
 
-        ascii_fallback = filename.encode("ascii", "replace").decode("ascii")
-        encoded_star = _url_quote(filename, safe="")
-        disposition = (
-            f'attachment; filename="{ascii_fallback}"; '
-            f"filename*=UTF-8''{encoded_star}"
-        )
-
-        loop = asyncio.get_running_loop()
-        # RSGI buffers the response body; avoid repeated executor handoffs
-        # and the extra join copy for the final payload.
-        body = await loop.run_in_executor(None, _read_whole_file, resolved)
-        total = len(body)
-
-        res._body = body
-        res._status = 200
-        res._hdr = [
-            ("content-type", "application/octet-stream"),
-            ("content-length", str(total)),
-            ("content-disposition", disposition),
-        ]
-        res._sent = True
+            disposition = _content_disposition("attachment", filename)
+            await res._send_file_streaming(
+                resolved_path=resolved,
+                content_type=b"application/octet-stream",
+                status=200,
+                chunk_size=chunk_size,
+                file_size=file_size,
+                extra_headers=(
+                    (b"content-disposition", disposition),
+                    (b"x-content-type-options", b"nosniff"),
+                ),
+                file_handle=file_handle,
+            )
+        finally:
+            if file_handle is not None:
+                file_handle.close()
 
     return download
 SLUG_RE = r"[-a-zA-Z0-9_]+"
@@ -563,6 +777,44 @@ def _last_forwarded(value: str) -> str:
     return parts[-1] if parts else ""
 
 
+_LIST_HEADER_NAMES = frozenset({
+    "cache-control", "pragma", "forwarded", "via", "te",
+    "if-none-match", "if-match", "link",
+})
+
+_HEADER_SINGLETONS = frozenset({
+    "host", "authorization", "content-type", "content-length",
+    "origin", "referer", "range", "if-modified-since",
+})
+
+
+def _is_list_header(name: str) -> bool:
+    return (
+        name == "accept"
+        or name.startswith("accept-")
+        or name.startswith("x-forwarded-")
+        or name in _LIST_HEADER_NAMES
+    )
+
+
+def _store_header(out: Dict[str, str], name: str, value: str) -> None:
+    if name == "cookie":
+        if name in out and out[name]:
+            out[name] = f"{out[name]}; {value}"
+        else:
+            out[name] = value
+    elif _is_list_header(name):
+        if name in out and out[name]:
+            out[name] = f"{out[name]}, {value}"
+        else:
+            out[name] = value
+    elif name in _HEADER_SINGLETONS:
+        if name not in out:
+            out[name] = value
+    else:
+        out[name] = value
+
+
 def _normalize_headers(raw: Any) -> Dict[str, str]:
     """Coerce any of the known header shapes to ``{lower(str): str}``.
 
@@ -586,7 +838,7 @@ def _normalize_headers(raw: Any) -> Dict[str, str]:
     # ------- Plain dict --------------------------------------------------
     if isinstance(raw, dict):
         for k, v in raw.items():
-            out[_decode_header_name(k).lower()] = _decode_header_value(v)
+            _store_header(out, _decode_header_name(k).lower(), _decode_header_value(v))
         return out
 
     # ------- Pair-shaped iterable (ASGI / typed lists) ------------------
@@ -621,7 +873,11 @@ def _normalize_headers(raw: Any) -> Dict[str, str]:
             return None
 
         for name in raw:
-            out[_decode_header_name(name).lower()] = _decode_header_value(_fetch(name))
+            _store_header(
+                out,
+                _decode_header_name(name).lower(),
+                _decode_header_value(_fetch(name)),
+            )
         return out
 
     # Pair-shaped entry (tuple/list).
@@ -630,11 +886,15 @@ def _normalize_headers(raw: Any) -> Dict[str, str]:
             if len(entry) < 2:
                 continue
             k, v = entry[0], entry[1]
-            out[_decode_header_name(k).lower()] = _decode_header_value(v)
+            _store_header(
+                out, _decode_header_name(k).lower(), _decode_header_value(v),
+            )
         elif isinstance(entry, dict):
             # Single-key dicts occasionally show up; flatten them.
             for k, v in entry.items():
-                out[_decode_header_name(k).lower()] = _decode_header_value(v)
+                _store_header(
+                    out, _decode_header_name(k).lower(), _decode_header_value(v),
+                )
         else:
             # Skip silently — we already accepted the shape, so a stray bad
             # entry should never 500 the request.
@@ -1018,14 +1278,24 @@ class RouterMap:
             cache.move_to_end(key)
             return cache[key]
 
+        result = self._match_exact(method, path)
+        if result[0] is None and path != "/":
+            alternate = path[:-1] if path.endswith("/") else path + "/"
+            if alternate != "/":
+                alternate_result = self._match_exact(method, alternate)
+                if alternate_result[0] is not None:
+                    result = alternate_result
+
+        self._cache_result(key, result)
+        return result
+
+    def _match_exact(self, method: str, path: str):
         static_table = self.static_routes.get(method)
         if static_table:
             found = static_table.get(path)
             if found:
                 handler, mws = found
-                result = handler, DotDict(), mws
-                self._cache_result(key, result)
-                return result
+                return handler, DotDict(), mws
 
         routes = self.dynamic_routes.get(method, ())
         first_segment = path.lstrip("/").split("/", 1)[0]
@@ -1053,13 +1323,9 @@ class RouterMap:
                         break
                 if casted is None:
                     continue
-                result = handler, DotDict(casted), mws
-                self._cache_result(key, result)
-                return result
+                return handler, DotDict(casted), mws
 
-        result = None, DotDict(), []
-        self._cache_result(key, result)
-        return result
+        return None, DotDict(), []
 
     def _cache_result(self, key: Tuple[str, str], result: Tuple[Any, DotDict, List[Any]]):
         # OrderedDict is insertion-ordered; ``popitem(last=False)`` evicts
@@ -1380,10 +1646,7 @@ class Request:
             return {}, {}
         elif ct_prefix.startswith("application/json"):
             # RFC 8259 §8.1 says implementations MAY ignore a leading
-            # BOM. orjson does NOT — it raises ``unexpected character``
-            # at the BOM byte. Some JS runtimes (older IE, some shims)
-            # and some Python HTTP clients DO prepend the UTF-8 BOM, so we
-            # strip it here so callers don't have to care. The BOM is
+            # BOM. fastsimdjson does not, so strip it here. The BOM is
             # exactly the three bytes ``EF BB BF``; nothing else is
             # valid in a JSON body before the first value.
             body_bytes = self._body
@@ -1396,14 +1659,11 @@ class Request:
                 # ``req.body`` for JSON don't blow up.
                 return {}, {}
             try:
-                return orjson.loads(body_bytes.decode("utf-8")), {}
-            except (orjson.JSONDecodeError, ValueError) as exc:
-                # Translate orjson's error into a clear framework-level
-                # ``ValueError`` so the dispatcher can catch it and
-                # return a 400 instead of bubbling a raw ``orjson.JSONDecodeError``
-                # all the way up to a 500 / disconnected socket. The original
-                # message is preserved so callers / logs still see where in
-                # the body the parse failed.
+                return fastsimdjson.loads(body_bytes), {}
+            except (ValueError, RecursionError) as exc:
+                # Translate parse errors into a framework-level
+                # ``ValueError`` so the dispatcher returns 400 instead
+                # of bubbling the raw parser exception.
                 raise ValueError(
                     f"Could not parse JSON request body: {exc}"
                 ) from exc
@@ -1489,7 +1749,15 @@ class Request:
         # client claiming a small body but streaming a larger one is rejected.
         # Default cap is 10 MiB; per-app override via App.max_body_size.
         max_body = self._max_body
-        
+        declared_length = self.headers.get("content-length")
+        if declared_length:
+            try:
+                parsed_length = int(declared_length)
+            except (TypeError, ValueError):
+                parsed_length = None
+            if parsed_length is not None and parsed_length > max_body:
+                raise PayloadTooLargeError(max_body)
+
         # Streaming path: multipart bodies are written part-by-part to
         # ``./temp`` while network chunks arrive. The full body is never
         # materialised in RAM -- a 5 GB upload flows receive() -> temp file
@@ -1528,14 +1796,10 @@ class Request:
                     # buffered path so behaviour is identical from the
                     # handler's perspective.
                     if len(chunk) > max_body:
-                        raise ValueError(
-                            f"Request body exceeds maximum size of {max_body} bytes"
-                        )
+                        raise PayloadTooLargeError(max_body)
                     running += len(chunk)
                     if running > max_body:
-                        raise ValueError(
-                            f"Request body exceeds maximum size of {max_body} bytes"
-                        )
+                        raise PayloadTooLargeError(max_body)
                     yield chunk
                     if not more:
                         return
@@ -1569,7 +1833,7 @@ class Request:
                     msg = await self.receive()
                 else:
                     msg = await self.receive
-            except:
+            except Exception:
                 break
 
             if isinstance(msg, dict):
@@ -1578,15 +1842,11 @@ class Request:
                     # Per-chunk cap: a single chunk larger than the entire
                     # budget is rejected immediately rather than buffered.
                     if len(chunk) > max_body:
-                        raise ValueError(
-                            f"Request body exceeds maximum size of {max_body} bytes"
-                        )
+                        raise PayloadTooLargeError(max_body)
                     running_total += len(chunk)
                     # Cumulative cap across all chunks.
                     if running_total > max_body:
-                        raise ValueError(
-                            f"Request body exceeds maximum size of {max_body} bytes"
-                        )
+                        raise PayloadTooLargeError(max_body)
                     chunks.append(chunk)
                     if not msg.get("more_body", False):
                         break
@@ -1597,9 +1857,7 @@ class Request:
                     # (same rule the multipart streaming path applies).
                     break
                 if len(chunk) > max_body:
-                    raise ValueError(
-                        f"Request body exceeds maximum size of {max_body} bytes"
-                    )
+                    raise PayloadTooLargeError(max_body)
                 running_total += len(chunk)
                 chunks.append(chunk)
 
@@ -1609,9 +1867,7 @@ class Request:
         body = b"".join(chunks)
         # Final hard cap — defense in depth if a chunk somehow slipped past.
         if len(body) > max_body:
-            raise ValueError(
-                f"Request body exceeds maximum size of {max_body} bytes"
-            )
+            raise PayloadTooLargeError(max_body)
         self._body = body
         if len(self._body) > MIN_BODY_TO_THREAD:
             self._cache, self._files = await asyncio.to_thread(self.parse_body)
@@ -1656,7 +1912,7 @@ class Request:
 
         res = self._res
         if res is not None:
-            res.after(self._cleanup_uploads)
+            res._add_local_finisher(self._cleanup_uploads)
 
     async def _cleanup_uploads(self):
         uploads = self._upload_files
@@ -1785,14 +2041,11 @@ class Request:
 import asyncio as _asyncio
 
 def _drain_finishers(res):
-    """Pop every finisher registered via ``res.finish(coro)`` and
-    schedule each one with ``asyncio.ensure_future``.
+    """Schedule no-arg callables from ``res._finishers__``.
 
-    Called by the response writer (after the response body has been
-    handed to the wire) and by the dispatcher's ``finally`` block
-    (handler-raise paths that never reached ``_send_body``). Never
-    awaited -- a slow finisher cannot delay the client. Idempotent:
-    calling twice is a no-op because we pop the list the first time.
+    Retained for compatibility with direct callers/tests. Response
+    ``finish()`` now stores async task publishers instead, which are
+    awaited by ``_flush_tasks`` before the response is sent.
     """
     finishers = res._finishers__
     if not finishers:
@@ -1821,18 +2074,16 @@ def _drain_finishers(res):
 class Response:
     __slots__ = ("_sent", "_send", "_app", "_header_map",
                  "_sent_body", "_sent_body_size", "_status", "_sent_headers", "_sendFile",
-                 "_download", "_chunks", "_wrote_head", "_ended", "_req",
+                 "_download", "_attachment__", "_chunks", "_wrote_head", "_ended", "_req",
                  "_streamed", "_streaming", "_response_started",
                  # Set by the session middleware (``app.use_session``)
                  # with the per-request cookie commit callable.
                  # Initialized to None in __init__ below.
                  "_finalize_session__",
-                 # List of async cleanup callables registered via
-                 # ``res.finish(coro)``. Drained with
-                 # ``asyncio.ensure_future`` AFTER the response body
-                 # has been handed to the wire -- never awaited, so
-                 # a slow finisher cannot delay the client.
-                 "_finishers__",
+                 # _finishers__: async task publishers from finish().
+                 # _local_finishers__: internal post-response cleanup
+                 # callables (upload temp files, etc.).
+                 "_finishers__", "_local_finishers__",
                  # Endpoint-response cache capture (``@app.cache``).
                  # The cached-dispatch wrapper sets a dict here before
                  # invoking the handler; ``_send_body`` fills it once
@@ -1867,6 +2118,34 @@ class Response:
             object.__setattr__(self, "_download", download_func)
             return download_func
         raise AttributeError(name)
+
+    def attachment(self, filename: Optional[str] = None):
+        """Set an attachment ``Content-Disposition`` header. Chainable.
+
+        Does not send a body or read a file. ``sendFile()`` honors the
+        pending attachment disposition, using this filename or the served
+        file's basename.
+        """
+        if self._sent:
+            return self
+        if filename is not None and not isinstance(filename, str):
+            raise TypeError(
+                "[flameo] attachment() filename must be a string or None"
+            )
+        safe = _sanitize_filename(filename, "") if filename else ""
+        disposition = (
+            _content_disposition("attachment", safe).decode("latin-1")
+            if safe else "attachment"
+        )
+        self.setHeader("Content-Disposition", disposition)
+        self._attachment__ = safe
+        if safe:
+            ctype, _ = mimetypes.guess_type(safe)
+            header_map = self._header_map
+            has_ct = bool(header_map and b"content-type" in header_map)
+            if ctype and not has_ct:
+                self.setHeader("Content-Type", ctype)
+        return self
 
     @property
     def req(self):
@@ -1903,6 +2182,7 @@ class Response:
         # sentinel.
         self._sendFile = None
         self._download = None
+        self._attachment__ = _ATTACHMENT_UNSET
         
         self._chunks: list[bytes] = []
         self._wrote_head = False
@@ -1919,42 +2199,71 @@ class Response:
         # when invoked. Default None means no session middleware ran
         # for this request, so the dispatcher's ``finally`` block no-ops.
         self._finalize_session__ = None
-        # Per-request async-cleanup list. ``res.finish(coro)`` appends;
-        # the framework drains it with ``asyncio.ensure_future`` after
-        # the response body has been handed to the wire (or, on
-        # handler-raise paths, in the dispatcher's finally block).
-        # Empty list = no per-request cleanup, so the cost is one
-        # pointer per response on the common /hello path.
+        # Per-request task publishers from finish(); flushed before
+        # a buffered response is sent.
         self._finishers__ = []
+        self._local_finishers__ = []
         # Endpoint-response cache capture — see the ``_cache_capture__``
         # slot comment above. Only the cached-dispatch wrapper sets it.
         self._cache_capture__ = None
 
-    # ----- res.finish(): per-request async cleanup ------------------------
-    def finish(self, fn):
-        """Register an async cleanup callable to run AFTER the response
-        body has been handed to the wire.
+    # ----- res.finish(): queue a durable background task ------------------
+    def finish(self, fn, *args, event=DEFAULT_TASK_EVENT, **kwargs):
+        """Queue an async background task.
 
-        ``fn`` may be an async coroutine function or a plain sync
-        callable. Each registered finisher is scheduled with
-        ``asyncio.ensure_future`` -- nothing awaits it, so a slow
-        finisher cannot delay the client.
+        ``fn`` must be a module-level async function. Positional and keyword
+        arguments must be JSON-native. Parameters named ``db`` and ``cache``
+        are injected by the worker and must not be supplied here.
 
-        Multiple finishers may be registered on the same response --
-        they run concurrently. A finisher that raises is silently
-        dropped; the others still run.
-
-        Both middlewares and route handlers may call ``res.finish()``,
-        and either may register any number of finishers.
+        Tasks are published before a buffered response is sent. Streaming
+        responses publish queued tasks when the stream ends.
         """
         if not callable(fn):
-            raise TypeError("res.finish() expects a callable")
-        self._finishers__.append(fn)
+            raise TypeError("res.finish() expects an async callable")
+        app = self._app
+        if app is None:
+            raise RuntimeError("[flameo] res.finish() requires an app instance")
+        publisher = app._prepare_task__(fn, args, kwargs, event)
+        self._finishers__.append(publisher)
         return self
-        
+
     after = finish
-    
-    
+
+    async def _flush_tasks(self):
+        publishers = self._finishers__
+        if not publishers:
+            return
+        self._finishers__ = []
+        results = await asyncio.gather(
+            *(publisher() for publisher in publishers),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+
+    def _add_local_finisher(self, fn):
+        self._local_finishers__.append(fn)
+
+    def _drain_local_finishers(self):
+        finishers = self._local_finishers__
+        if not finishers:
+            return
+        self._local_finishers__ = []
+        for fn in finishers:
+            try:
+                result = fn()
+            except Exception:
+                continue
+            if not inspect.iscoroutine(result):
+                async def _wrap(_result=result):
+                    return _result
+                result = _wrap()
+            try:
+                asyncio.ensure_future(result)
+            except RuntimeError:
+                pass
+
     def status(self, code: int):
         """Set the response status code and return ``self`` for chaining.
 
@@ -1972,9 +2281,13 @@ class Response:
 
     # ----- Chainable header ----------------------------------------------
     def setHeader(self, key, value):
+        key = _validate_header_name(key)
+        value = _validate_header_value(value)
         if self._header_map is None:
             self._header_map = dict(self._app._base_header_map)
         self._header_map[key.lower().encode()] = value.encode()
+        if key.lower() == "content-disposition":
+            self._attachment__ = _ATTACHMENT_UNSET
         # Auto-flip streaming mode when the caller sets an SSE-style
         # Content-Type. This makes the natural
         # ``setHeader("Content-Type", "text/event-stream") + write(...)``
@@ -1989,29 +2302,37 @@ class Response:
     set = setHeader
 
     # ----- Chainable cookie ----------------------------------------------
-    def cookie(self, name: str, value: str, options: dict = None, **kwargs):
+    def cookie(self, name: str, value: str, options: dict = None, *,
+               encode_value: bool = False, **kwargs):
         """Set a ``Set-Cookie`` header. Chainable.
         """
         if self._sent:
             return self
+        name = _validate_cookie_name(name)
         opts = dict(options) if options else {}
         opts.update(kwargs)
+        if "encode_value" in opts:
+            encode_value = bool(opts.pop("encode_value"))
+        value = _validate_cookie_value(value, encode_value)
         parts = [f"{name}={value}"]
         if "maxAge" in opts and opts["maxAge"] is not None:
             parts.append(f"Max-Age={int(opts['maxAge'])}")
         if opts.get("expires") is not None:
-            parts.append(f"Expires={opts['expires']}")
+            parts.append(
+                f"Expires={_validate_cookie_attr('expires', opts['expires'])}"
+            )
         if opts.get("domain"):
-            parts.append(f"Domain={opts['domain']}")
-        path = opts.get("path", "/")
+            parts.append(
+                f"Domain={_validate_cookie_attr('domain', opts['domain'])}"
+            )
+        path = _validate_cookie_attr("path", opts.get("path", "/"))
         parts.append(f"Path={path}")
         if opts.get("httpOnly"):
             parts.append("HttpOnly")
         if opts.get("secure"):
             parts.append("Secure")
         if opts.get("sameSite"):
-            ss = str(opts["sameSite"])
-            parts.append(f"SameSite={ss[0].upper()}{ss[1:].lower()}" if ss.lower() != "none" else "SameSite=None")
+            parts.append(f"SameSite={_same_site_value(opts['sameSite'])}")
         if opts.get("partitioned"):
             parts.append("Partitioned")
         if opts.get("priority") is not None:
@@ -2030,19 +2351,21 @@ class Response:
         """
         if self._sent:
             return self
+        name = _validate_cookie_name(name)
         merged = {**options} if options else {}
         merged.update(kwargs)
-        path = merged.get("path", "/")
+        path = _validate_cookie_attr("path", merged.get("path", "/"))
         parts = [f"{name}=", "Expires=Thu, 01 Jan 1970 00:00:00 GMT", f"Path={path}"]
         if merged.get("domain"):
-            parts.append(f"Domain={merged['domain']}")
+            parts.append(
+                f"Domain={_validate_cookie_attr('domain', merged['domain'])}"
+            )
         if merged.get("httpOnly"):
             parts.append("HttpOnly")
         if merged.get("secure"):
             parts.append("Secure")
         if merged.get("sameSite"):
-            ss = str(merged["sameSite"])
-            parts.append(f"SameSite={ss[0].upper()}{ss[1:].lower()}" if ss.lower() != "none" else "SameSite=None")
+            parts.append(f"SameSite={_same_site_value(merged['sameSite'])}")
         if merged.get("partitioned"):
             parts.append("Partitioned")
         if merged.get("priority") is not None:
@@ -2069,23 +2392,32 @@ class Response:
             return self
         req = self._req
         names = list(req.cookies.keys()) if (req is not None and getattr(req, "cookies", None)) else []
+        names = [
+            name for name in names
+            if isinstance(name, str) and _HEADER_TOKEN_RE.match(name)
+        ]
         if not names:
             return self
         merged = {**options} if options else {}
         merged.update(kwargs)
-        path = merged.get("path", "/")
+        path = _validate_cookie_attr("path", merged.get("path", "/"))
+        domain = None
+        if merged.get("domain"):
+            domain = _validate_cookie_attr("domain", merged["domain"])
+        same_site = None
+        if merged.get("sameSite"):
+            same_site = _same_site_value(merged["sameSite"])
         chunks = []
         for name in names:
             parts = [f"{name}=", "Expires=Thu, 01 Jan 1970 00:00:00 GMT", f"Path={path}"]
-            if merged.get("domain"):
-                parts.append(f"Domain={merged['domain']}")
+            if domain:
+                parts.append(f"Domain={domain}")
             if merged.get("httpOnly"):
                 parts.append("HttpOnly")
             if merged.get("secure"):
                 parts.append("Secure")
-            if merged.get("sameSite"):
-                ss = str(merged["sameSite"])
-                parts.append(f"SameSite={ss[0].upper()}{ss[1:].lower()}" if ss.lower() != "none" else "SameSite=None")
+            if same_site:
+                parts.append(f"SameSite={same_site}")
             if merged.get("partitioned"):
                 parts.append("Partitioned")
             if merged.get("priority") is not None:
@@ -2129,7 +2461,7 @@ class Response:
                     v = v[0] if v else None
                 if isinstance(v, str) and _VALID_JSONP_NAME.match(v):
                     callback = v
-        body = _orjson_dumps_fast(data)
+        body = _json_dumps(data)
         if callback:
             
             self.setHeader("X-Content-Type-Options", "nosniff")
@@ -2239,8 +2571,10 @@ class Response:
                     "body": b"",
                 })
             self._sent = True
-            # Streaming terminator hit the wire -- drain finishers.
-            _drain_finishers(self)
+            try:
+                await self._flush_tasks()
+            except Exception:
+                pass
             return
 
         # Buffered path (no prior ``stream()`` call): existing behaviour.
@@ -2397,13 +2731,7 @@ class Response:
 
     # ----- Terminal methods ----------------------------------------------
     async def json(self, data, status: int = None):
-        # Hot path: orjson is already the cheapest JSON serializer. The
-        # `OPT_SERIALIZE_NUMPY` flag costs every call — only opt in when
-        # the payload actually contains numpy scalars, which is rare on
-        # /hello-style routes. The wrapped form below detects numpy at
-        # runtime only when the data is dict/list/tuple; primitive
-        # payloads skip the check entirely.
-        body = _orjson_dumps_fast(data)
+        body = _json_dumps(data)
         # Compression is decided inside ``_send_body`` (single funnel
         # for json/send/sendFile small-file paths) so the same gate
         # covers every response shape — and so we add ``Vary:
@@ -2449,16 +2777,18 @@ class Response:
                 "res.export() expects bytes-like body; got "
                 f"{type(body).__name__}."
             )
+        filename = _sanitize_filename(filename, "download")
         content_type, _ = mimetypes.guess_type(filename)
         if not content_type:
             content_type = "application/octet-stream"
-        disposition = f'attachment; filename="{filename}"'
         if self._header_map is None:
             self._header_map = dict(self._app._base_header_map)
-        self._header_map[b"content-disposition"] = disposition.encode("utf-8")
+        self._header_map[b"content-disposition"] = _content_disposition(
+            "attachment", filename,
+        )
         if headers:
             for key, value in headers.items():
-                self._header_map[key.lower().encode()] = str(value).encode("utf-8")
+                self.setHeader(key, str(value))
         await self._send_body(
             body,
             content_type.encode("utf-8"),
@@ -2512,27 +2842,34 @@ class Response:
         await self._send_body(body, b"text/html; charset=utf-8", self._status)
 
     async def _send_body(self, body, content_type, status):
+        if self._sent:
+            return
         # Endpoint-response cache capture (fill-once, BEFORE the session
         # finalize hook so session-minted Set-Cookie headers can never
         # enter a cached entry, and BEFORE compression so the stored
         # body is raw and replay can re-negotiate per request).
         cap = self._cache_capture__
-        if cap is not None and not cap:
+        if cap is not None and not cap.get("captured"):
             hm = self._header_map
             if hm is None:
-                cap["headers"] = []
+                headers_pairs = []
             else:
-                cap["headers"] = [
+                headers_pairs = [
                     (k.decode("latin-1"),
                      v.decode("latin-1") if not isinstance(v, list)
                      else [i.decode("latin-1") for i in v])
                     for k, v in hm.items()
                 ]
+            pre_headers = cap.pop("pre_headers", None) or {}
+            cap["headers"] = _filter_captured_headers(
+                headers_pairs, pre_headers,
+            )
             cap["status"] = status
             cap["ct"] = (content_type.decode("latin-1")
                          if isinstance(content_type, (bytes, bytearray))
                          else content_type)
             cap["body"] = body
+            cap["captured"] = True
 
         # Session middleware hook — fires once on the way to the wire,
         # after the handler ran and after any other middleware had a
@@ -2598,6 +2935,9 @@ class Response:
                 headers = [ct, cl]
             headers_t = headers
 
+        if not any(k == b"x-content-type-options" for k, _ in headers):
+            headers.append((b"x-content-type-options", b"nosniff"))
+
         # Mirror the response onto instance slots so the request logger
         # sees the real status/body length. _sent_headers is only kept
         # when logging is enabled; the cheap bool check avoids the
@@ -2607,6 +2947,8 @@ class Response:
         self._status = status
         if app._show_requests:
             self._sent_headers = headers_t
+
+        await self._flush_tasks()
 
         try:
             send = self._send
@@ -2625,13 +2967,11 @@ class Response:
             self._sent = True
         except Exception as e:
             raise ValueError(e)
-        # Response handed to the wire -- drain finishers.
-        _drain_finishers(self)
 
     async def _send_file_streaming(self, *, resolved_path: str,
                                    content_type: bytes, status: int,
                                    chunk_size: int, file_size,
-                                   extra_headers):
+                                   extra_headers, file_handle=None):
         """Stream a file in chunks via ASGI ``http.response.body``.
 
         Replaces the old ``f.read()`` + ``_send_body(...)`` path used by
@@ -2650,6 +2990,39 @@ class Response:
             return
 
         loop = asyncio.get_running_loop()
+
+        if (getattr(self._req, "method", "GET") or "GET").upper() == "HEAD":
+            headers: list[tuple[bytes, bytes]] = []
+            if self._header_map is not None:
+                for k, v in self._header_map.items():
+                    if k in (b"content-type", b"content-length"):
+                        continue
+                    if isinstance(v, list):
+                        headers.extend((k, item) for item in v)
+                    else:
+                        headers.append((k, v))
+            headers.append((b"content-type", content_type))
+            if file_size is not None:
+                headers.append((b"content-length", str(file_size).encode()))
+            for k, v in extra_headers:
+                headers = [(hk, hv) for hk, hv in headers if hk != k]
+                headers.append((k, v))
+            if not any(k == b"x-content-type-options" for k, _ in headers):
+                headers.append((b"x-content-type-options", b"nosniff"))
+            self._sent_body = b""
+            self._sent_body_size = 0
+            self._status = status
+            if getattr(self._app, "_show_requests", False):
+                self._sent_headers = headers
+            await self._flush_tasks()
+            await send({
+                "type": "http.response.start",
+                "status": status,
+                "headers": headers,
+            })
+            await send({"type": "http.response.body", "body": b""})
+            self._sent = True
+            return
 
         # ------------------------------------------------------------------
         # Adaptive chunk-size policy.
@@ -2675,9 +3048,14 @@ class Response:
         # EOF naturally.
         # ------------------------------------------------------------------
         if file_size is not None and file_size < 64 * 1024:
-            small_body = await loop.run_in_executor(
-                None, _read_whole_file, resolved_path,
-            )
+            if file_handle is not None:
+                small_body = await loop.run_in_executor(
+                    None, _read_open_file, file_handle,
+                )
+            else:
+                small_body = await loop.run_in_executor(
+                    None, _read_whole_file, resolved_path,
+                )
             # Compression gate (mirrors _send_body). Small files go
             # through the same single-shot path, so we get a precise
             # Content-Length on the wire instead of chunked transfer —
@@ -2693,6 +3071,8 @@ class Response:
             headers: list[tuple[bytes, bytes]] = []
             if self._header_map is not None:
                 for k, v in self._header_map.items():
+                    if k in (b"content-type", b"content-length"):
+                        continue
                     if isinstance(v, list):
                         headers.extend((k, item) for item in v)
                     else:
@@ -2723,6 +3103,8 @@ class Response:
             if app._show_requests:
                 self._sent_headers = headers
 
+            await self._flush_tasks()
+
             try:
                 self._response_started = True
                 await send({
@@ -2739,8 +3121,6 @@ class Response:
                 self._sent = True
             except Exception:
                 raise
-            # Response handed to the wire -- drain finishers.
-            _drain_finishers(self)
             return
 
         # Decide streaming chunk size based on the file's magnitude.
@@ -2773,6 +3153,8 @@ class Response:
         headers: list[tuple[bytes, bytes]] = []
         if self._header_map is not None:
             for k, v in self._header_map.items():
+                if k in (b"content-type", b"content-length"):
+                    continue
                 if isinstance(v, list):
                     headers.extend((k, item) for item in v)
                 else:
@@ -2816,6 +3198,7 @@ class Response:
         # therefore equal the file size; the only memory held at any
         # moment is one ``effective_chunk`` buffer plus the ASGI server's
         # internal write buffer.
+        await self._flush_tasks()
         try:
             self._response_started = True
             await send({
@@ -2842,7 +3225,11 @@ class Response:
                         "body": codec_header,
                         "more_body": True,
                     })
-                with open(resolved_path, "rb") as f:
+                file_ctx = (
+                    contextlib.nullcontext(file_handle)
+                    if file_handle is not None else open(resolved_path, "rb")
+                )
+                with file_ctx as f:
                     read_chunk = functools.partial(f.read, effective_chunk)
                     while True:
                         chunk = await loop.run_in_executor(None, read_chunk)
@@ -2875,7 +3262,11 @@ class Response:
                         "more_body": True,
                     })
             else:
-                with open(resolved_path, "rb") as f:
+                file_ctx = (
+                    contextlib.nullcontext(file_handle)
+                    if file_handle is not None else open(resolved_path, "rb")
+                )
+                with file_ctx as f:
                     # Bind a no-arg partial so the executor only sees one
                     # argument (the file handle) and we can swap it in a
                     # single statement. ``effective_chunk`` is the size-tier-
@@ -2906,8 +3297,6 @@ class Response:
             # the real exception in debug mode. Don't leave the response
             # marked sent — a downstream try/except may want to retry.
             raise
-        # Streaming terminator hit the wire -- drain finishers.
-        _drain_finishers(self)
 
 
 class RSGIResponse:
@@ -2915,17 +3304,15 @@ class RSGIResponse:
     # __getattr__ builder below is the canonical source. `_sendFile`
     # caches the closure after first access.
     __slots__ = ("_hdr", "_sent", "_body", "_status", "_sendFile",
-                 "_download", "_chunks", "_wrote_head", "_ended", "_req",
+                 "_download", "_attachment__", "_chunks", "_wrote_head", "_ended", "_req",
                  "_streamed", "_streaming", "_proto", "_transport", "_app",
                  # Set by the session middleware (``app.use_session``)
                  # with the per-request cookie commit callable.
                  "_finalize_session__",
-                 # List of async cleanup callables registered via
-                 # ``res.finish(coro)``. Drained with
-                 # ``asyncio.ensure_future`` AFTER the response body
-                 # has been handed to the wire -- never awaited, so
-                 # a slow finisher cannot delay the client.
-                 "_finishers__",
+                 # _finishers__: async task publishers from finish().
+                 # _local_finishers__: internal post-response cleanup
+                 # callables (upload temp files, etc.).
+                 "_finishers__", "_local_finishers__",
                  # Endpoint-response cache capture — mirrors the ASGI
                  # ``Response._cache_capture__`` slot above.
                  "_cache_capture__")
@@ -2948,6 +3335,27 @@ class RSGIResponse:
             return download_func
         raise AttributeError(name)
 
+    def attachment(self, filename: Optional[str] = None):
+        if self._sent:
+            return self
+        if filename is not None and not isinstance(filename, str):
+            raise TypeError(
+                "[flameo] attachment() filename must be a string or None"
+            )
+        safe = _sanitize_filename(filename, "") if filename else ""
+        disposition = (
+            _content_disposition("attachment", safe).decode("latin-1")
+            if safe else "attachment"
+        )
+        self.setHeader("Content-Disposition", disposition)
+        self._attachment__ = safe
+        if safe:
+            ctype, _ = mimetypes.guess_type(safe)
+            has_ct = any(str(key).lower() == "content-type" for key, _ in self._hdr)
+            if ctype and not has_ct:
+                self.setHeader("Content-Type", ctype)
+        return self
+
     @property
     def req(self):
         return self._req
@@ -2960,6 +3368,7 @@ class RSGIResponse:
         self._app = app  # back-ref for res.render() -> jinja2 environment
         self._sendFile = None  # lazy sendFile cache (see __getattr__)
         self._download = None
+        self._attachment__ = _ATTACHMENT_UNSET
         self._req = req
         if req is not None:
             try:
@@ -2977,29 +3386,61 @@ class RSGIResponse:
         self._ended = False
         # Set by the session middleware; see ``Response._finalize_session__``.
         self._finalize_session__ = None
-        # Per-request async-cleanup list. ``res.finish(coro)`` appends;
-        # the framework drains it with ``asyncio.ensure_future`` after
-        # the response body has been handed to the wire (or, on
-        # handler-raise paths, in the dispatcher's finally block).
+        # Per-request task publishers from finish(); flushed before
+        # a buffered response is sent.
         self._finishers__ = []
+        self._local_finishers__ = []
         # Endpoint-response cache capture — see ``Response``.
         self._cache_capture__ = None
 
-    # ----- res.finish(): per-request async cleanup ------------------------
-    def finish(self, fn):
-        """RSGI mirror of ``Response.finish``.
-
-        Same contract: callable is appended to ``_finishers__`` and
-        drained with ``asyncio.ensure_future`` after the response
-        body has been handed to the wire (or in the dispatcher
-        finally block for handler-raise paths).
-        """
+    # ----- res.finish(): queue a durable background task ------------------
+    def finish(self, fn, *args, event=DEFAULT_TASK_EVENT, **kwargs):
+        """RSGI mirror of ``Response.finish``."""
         if not callable(fn):
-            raise TypeError("res.finish() expects a callable")
-        self._finishers__.append(fn)
+            raise TypeError("res.finish() expects an async callable")
+        app = self._app
+        if app is None:
+            raise RuntimeError("[flameo] res.finish() requires an app instance")
+        publisher = app._prepare_task__(fn, args, kwargs, event)
+        self._finishers__.append(publisher)
         return self
 
     after = finish
+
+    async def _flush_tasks(self):
+        publishers = self._finishers__
+        if not publishers:
+            return
+        self._finishers__ = []
+        results = await asyncio.gather(
+            *(publisher() for publisher in publishers),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+
+    def _add_local_finisher(self, fn):
+        self._local_finishers__.append(fn)
+
+    def _drain_local_finishers(self):
+        finishers = self._local_finishers__
+        if not finishers:
+            return
+        self._local_finishers__ = []
+        for fn in finishers:
+            try:
+                result = fn()
+            except Exception:
+                continue
+            if not inspect.iscoroutine(result):
+                async def _wrap(_result=result):
+                    return _result
+                result = _wrap()
+            try:
+                asyncio.ensure_future(result)
+            except RuntimeError:
+                pass
 
     def status(self, code: int):
         if self._sent:
@@ -3011,9 +3452,13 @@ class RSGIResponse:
 
     # ----- Chainable header ----------------------------------------------
     def setHeader(self, key: str, value: str):
+        key = _validate_header_name(key)
+        value = _validate_header_value(value)
         k, v = key.lower(), value
         self._hdr = [(hk, hv) for hk, hv in self._hdr if hk != k]
         self._hdr.append((k, v))
+        if k == "content-disposition":
+            self._attachment__ = _ATTACHMENT_UNSET
         # Auto-flip streaming mode on SSE Content-Type, mirroring the
         # ASGI Response. Lets the
         # ``setHeader("Content-Type", "text/event-stream") + write(...)``
@@ -3027,26 +3472,35 @@ class RSGIResponse:
     set = setHeader
 
     # ----- Chainable cookie ----------------------------------------------
-    def cookie(self, name: str, value: str, options: dict = None, **kwargs):
+    def cookie(self, name: str, value: str, options: dict = None, *,
+               encode_value: bool = False, **kwargs):
         if self._sent:
             return self
+        name = _validate_cookie_name(name)
         opts = dict(options) if options else {}
         opts.update(kwargs)
+        if "encode_value" in opts:
+            encode_value = bool(opts.pop("encode_value"))
+        value = _validate_cookie_value(value, encode_value)
         parts = [f"{name}={value}"]
         if "maxAge" in opts and opts["maxAge"] is not None:
             parts.append(f"Max-Age={int(opts['maxAge'])}")
         if opts.get("expires") is not None:
-            parts.append(f"Expires={opts['expires']}")
+            parts.append(
+                f"Expires={_validate_cookie_attr('expires', opts['expires'])}"
+            )
         if opts.get("domain"):
-            parts.append(f"Domain={opts['domain']}")
-        parts.append(f"Path={opts.get('path', '/')}")
+            parts.append(
+                f"Domain={_validate_cookie_attr('domain', opts['domain'])}"
+            )
+        path = _validate_cookie_attr("path", opts.get("path", "/"))
+        parts.append(f"Path={path}")
         if opts.get("httpOnly"):
             parts.append("HttpOnly")
         if opts.get("secure"):
             parts.append("Secure")
         if opts.get("sameSite"):
-            ss = str(opts["sameSite"])
-            parts.append(f"SameSite={ss[0].upper()}{ss[1:].lower()}" if ss.lower() != "none" else "SameSite=None")
+            parts.append(f"SameSite={_same_site_value(opts['sameSite'])}")
         if opts.get("partitioned"):
             parts.append("Partitioned")
         if opts.get("priority") is not None:
@@ -3063,20 +3517,22 @@ class RSGIResponse:
         """
         if self._sent:
             return self
+        name = _validate_cookie_name(name)
         merged = {**options} if options else {}
         merged.update(kwargs)
-        path = merged.get("path", "/")
+        path = _validate_cookie_attr("path", merged.get("path", "/"))
         self._hdr = [(hk, hv) for hk, hv in self._hdr if hk != "set-cookie"]
         parts = [f"{name}=", "Expires=Thu, 01 Jan 1970 00:00:00 GMT", f"Path={path}"]
         if merged.get("domain"):
-            parts.append(f"Domain={merged['domain']}")
+            parts.append(
+                f"Domain={_validate_cookie_attr('domain', merged['domain'])}"
+            )
         if merged.get("httpOnly"):
             parts.append("HttpOnly")
         if merged.get("secure"):
             parts.append("Secure")
         if merged.get("sameSite"):
-            ss = str(merged["sameSite"])
-            parts.append(f"SameSite={ss[0].upper()}{ss[1:].lower()}" if ss.lower() != "none" else "SameSite=None")
+            parts.append(f"SameSite={_same_site_value(merged['sameSite'])}")
         if merged.get("partitioned"):
             parts.append("Partitioned")
         if merged.get("priority") is not None:
@@ -3098,25 +3554,34 @@ class RSGIResponse:
             return self
         req = self._req
         names = list(req.cookies.keys()) if (req is not None and getattr(req, "cookies", None)) else []
+        names = [
+            name for name in names
+            if isinstance(name, str) and _HEADER_TOKEN_RE.match(name)
+        ]
         if not names:
             return self
         merged = {**options} if options else {}
         merged.update(kwargs)
-        path = merged.get("path", "/")
+        path = _validate_cookie_attr("path", merged.get("path", "/"))
+        domain = None
+        if merged.get("domain"):
+            domain = _validate_cookie_attr("domain", merged["domain"])
+        same_site = None
+        if merged.get("sameSite"):
+            same_site = _same_site_value(merged["sameSite"])
         # Always drop existing Set-Cookie entries first so the bulk clear
         # wins over any prior cookie() call.
         self._hdr = [(hk, hv) for hk, hv in self._hdr if hk != "set-cookie"]
         for name in names:
             parts = [f"{name}=", "Expires=Thu, 01 Jan 1970 00:00:00 GMT", f"Path={path}"]
-            if merged.get("domain"):
-                parts.append(f"Domain={merged['domain']}")
+            if domain:
+                parts.append(f"Domain={domain}")
             if merged.get("httpOnly"):
                 parts.append("HttpOnly")
             if merged.get("secure"):
                 parts.append("Secure")
-            if merged.get("sameSite"):
-                ss = str(merged["sameSite"])
-                parts.append(f"SameSite={ss[0].upper()}{ss[1:].lower()}" if ss.lower() != "none" else "SameSite=None")
+            if same_site:
+                parts.append(f"SameSite={same_site}")
             if merged.get("partitioned"):
                 parts.append("Partitioned")
             if merged.get("priority") is not None:
@@ -3150,11 +3615,12 @@ class RSGIResponse:
                     v = v[0] if v else None
                 if isinstance(v, str) and _VALID_JSONP_NAME.match(v):
                     callback = v
-        body = orjson.dumps(data, default=_orjson_default)
+        body = _json_dumps(data)
         if callback:
             self.setHeader("X-Content-Type-Options", "nosniff")
             self.setHeader("Content-Type", "application/javascript; charset=utf-8")
             payload = b"/**/ typeof " + callback.encode() + b" === 'function' && " + callback.encode() + b"(" + body + b");"
+            await self._flush_tasks()
             self._body = payload
             if status is not None:
                 self._status = status
@@ -3241,6 +3707,10 @@ class RSGIResponse:
                 if self._transport is not None:
                     await self._transport.send_bytes(bytes(chunk))
                     self._transport = None
+                    try:
+                        await self._flush_tasks()
+                    except Exception:
+                        pass
                     return
                 self._chunks.append(bytes(chunk))
                 self._streaming = False
@@ -3264,6 +3734,10 @@ class RSGIResponse:
         # transport so granian finalises the response.
         if self._streamed:
             self._transport = None
+            try:
+                await self._flush_tasks()
+            except Exception:
+                pass
             return
         if not self._chunks:
             await self.send("", self._status)
@@ -3272,12 +3746,8 @@ class RSGIResponse:
         ct = next((v for k, v in self._hdr if k == "content-type"), None)
         if ct is None:
             self.setHeader("Content-Type", "text/plain; charset=utf-8")
+        await self._flush_tasks()
         self._sent = True
-        # Response assembled and marked sent -- drain finishers so any
-        # cleanup runs as soon as the wire-send is complete (the
-        # RSGI dispatcher reads _body/_hdr/_status in __rsgi__ and
-        # hands them to granian right after we return).
-        _drain_finishers(self)
 
     # ----- SSE-friendly writer ----------------------------------------
     async def stream(self, chunk, encoding: str = "utf-8") -> bool:
@@ -3333,7 +3803,7 @@ class RSGIResponse:
     async def json(self, data, status: int = None) -> None:
         if self._sent:
             return
-        body = orjson.dumps(data, default=_orjson_default)
+        body = _json_dumps(data)
         await self._send_body(body, b"application/json", status if status is not None else self._status)
 
     async def send(self, data: str | bytes, status: int = None) -> None:
@@ -3342,12 +3812,12 @@ class RSGIResponse:
         body = data.encode() if isinstance(data, str) else data
         await self._send_body(body, b"text/plain; charset=utf-8", status if status is not None else self._status)
     async def export(self, body, filename: str, headers: dict = None) -> None:
-        """RSGI mirror of :meth:`Response.attachment`.
+        """RSGI mirror of :meth:`Response.export`.
 
-        See the ASGI version for the full contract — this method
+        See the ASGI version for the full contract - this method
         only differs in the header-list data structure (``_hdr`` is a
-        list of byte-tuples here, vs. the ASGI dict). It still
-        infers content-type from the filename, sets
+        list of tuples here, vs. the ASGI dict). It still infers
+        content-type from the sanitized filename, sets
         ``Content-Disposition: attachment; filename="<name>"``,
         and merges any caller-supplied headers on top.
         """
@@ -3360,18 +3830,26 @@ class RSGIResponse:
                 "res.export() expects bytes-like body; got "
                 f"{type(body).__name__}."
             )
+        filename = _sanitize_filename(filename, "download")
         content_type, _ = mimetypes.guess_type(filename)
         if not content_type:
             content_type = "application/octet-stream"
-        disposition = f'attachment; filename="{filename}"'
-        # Rebuild the header list to dedupe — same pattern as setHeader.
-        def _put(hdr_list, key, value):
-            kl = key.lower()
-            return [(hk, hv) for hk, hv in hdr_list if hk != kl] + [(kl, value)]
-        self._hdr = _put(self._hdr, "content-disposition", disposition)
+        disposition = _content_disposition("attachment", filename).decode(
+            "latin-1"
+        )
+        content_type, _ = mimetypes.guess_type(filename)
+        if not content_type:
+            content_type = "application/octet-stream"
+        disposition = _content_disposition("attachment", filename).decode(
+            "latin-1"
+        )
+        self._hdr = [
+            (hk, hv) for hk, hv in self._hdr if hk != "content-disposition"
+        ]
+        self._hdr.append(("content-disposition", disposition))
         if headers:
             for key, value in headers.items():
-                self._hdr = _put(self._hdr, key, str(value))
+                self.setHeader(key, str(value))
         await self._send_body(
             body,
             content_type.encode("utf-8"),
@@ -3428,13 +3906,18 @@ class RSGIResponse:
         # The body stays raw here — ``__rsgi__`` compresses later, so
         # replaying through this funnel re-compresses per request.
         cap = self._cache_capture__
-        if cap is not None and not cap:
-            cap["headers"] = [(k, v) for k, v in self._hdr]
+        if cap is not None and not cap.get("captured"):
+            headers_pairs = [(k, v) for k, v in self._hdr]
+            pre_headers = cap.pop("pre_headers", None) or {}
+            cap["headers"] = _filter_captured_headers(
+                headers_pairs, pre_headers,
+            )
             cap["status"] = status
             cap["ct"] = (content_type.decode("latin-1")
                          if isinstance(content_type, (bytes, bytearray))
                          else content_type)
             cap["body"] = body
+            cap["captured"] = True
 
         # Session middleware hook — see ASGI Response._send_body.
         # Session middleware hook — see ASGI Response._send_body.
@@ -3448,6 +3931,7 @@ class RSGIResponse:
 
         if self._sent:
             return
+        await self._flush_tasks()
         self._body = body
         self._status = status
 
@@ -3465,12 +3949,9 @@ class RSGIResponse:
             hdr = [(k, v) for k, v in hdr if k != "content-length"]
             self._hdr = hdr
         hdr.append(("content-length", str(len(body))))
+        if not any(k == "x-content-type-options" for k, _ in hdr):
+            hdr.append(("x-content-type-options", "nosniff"))
         self._sent = True
-        # Body assembled and marked sent -- drain finishers. The actual
-        # wire-send happens later in __rsgi__ which calls _into_bytes
-        # and hands the bytes to granian; the dispatcher's finally
-        # block will also drain in case _into_bytes raises.
-        _drain_finishers(self)
 
     def _into_bytes(self) -> tuple[int, list[tuple[str, str]], bytes]:
         return self._status, self._hdr, self._body
@@ -3478,31 +3959,34 @@ class RSGIResponse:
     async def _send_file_streaming(self, *, resolved_path: str,
                                    content_type: bytes, status: int,
                                    chunk_size: int, file_size,
-                                   extra_headers: tuple):
+                                   extra_headers: tuple, file_handle=None):
         """RSGI counterpart of ``Response._send_file_streaming``.
         """
         loop = asyncio.get_running_loop()
-        # RSGI's response_bytes path buffers the complete response. Read it
-        # once rather than scheduling one executor hop per chunk and joining
-        # a second full-size bytes object afterward.
-        body = await loop.run_in_executor(None, _read_whole_file, resolved_path)
+        is_head = (getattr(self._req, "method", "GET") or "GET").upper() == "HEAD"
+        if is_head:
+            body = b""
+        elif file_handle is not None:
+            body = await loop.run_in_executor(None, _read_open_file, file_handle)
+        else:
+            body = await loop.run_in_executor(None, _read_whole_file, resolved_path)
 
+        await self._flush_tasks()
         self._body = body
         self._status = status
-        # ``content-type`` is always set; Content-Length goes alongside
-        # it on the success path so a request that never touched the
-        # framework's ``setHeader`` still sends a valid framed response.
-        # ``extra_headers`` arrives as bytes tuples (the contract shared
-        # with the ASGI mirror) — decoded once here at the protocol
-        # boundary because granian's RSGI requires native str pairs.
-        headers = [("content-type", content_type.decode("latin-1"))]
+        headers = [
+            (str(k), str(v)) for k, v in self._hdr
+            if str(k).lower() not in ("content-type", "content-length")
+        ]
+        headers.append(("content-type", content_type.decode("latin-1")))
         if file_size is not None:
-            headers.append(("content-length", str(len(body))))
-        headers.extend(
-            (k.decode("latin-1"), v.decode("latin-1"))
-            for k, v in extra_headers
-        )
+            headers.append(("content-length", str(len(body) if not is_head else file_size)))
+        for k, v in extra_headers:
+            key = k.decode("latin-1")
+            value = v.decode("latin-1")
+            headers = [(hk, hv) for hk, hv in headers if hk.lower() != key.lower()]
+            headers.append((key, value))
+        if not any(str(k).lower() == "x-content-type-options" for k, _ in headers):
+            headers.append(("x-content-type-options", "nosniff"))
         self._hdr = headers
         self._sent = True
-        # Body assembled and marked sent -- drain finishers.
-        _drain_finishers(self)

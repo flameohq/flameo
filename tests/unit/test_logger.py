@@ -294,6 +294,23 @@ def test_writer_process_writes_records_to_daily_file(tmp_path):
     assert "flameo.<unknown>:0" in text
 
 
+def test_writer_process_appends_file_suffix(tmp_path):
+    log_dir = tmp_path / "logs"
+    records = queue.Queue()
+    records.put(_payload("worker failure", level=logging.ERROR))
+    records.put(None)
+
+    _writer_process_main(
+        str(log_dir), records, max_bytes=1024 * 1024, file_suffix="-12345"
+    )
+
+    files = sorted(log_dir.glob("*.log"))
+    assert [item.name for item in files] == [
+        f"flameo-{_DAY.isoformat()}-12345.log"
+    ]
+    assert "worker failure" in files[0].read_text(encoding="utf-8")
+
+
 def test_writer_process_resumes_the_last_numbered_file(tmp_path):
     log_dir = tmp_path / "logs"
     log_dir.mkdir()
@@ -730,3 +747,27 @@ def test_flameo_app_applies_log_directory_and_size(monkeypatch, app_factory, tmp
     app_factory(log_dir=str(tmp_path / "logs"), max_log_bytes=8192)
 
     assert calls == {"log_dir": str(tmp_path / "logs"), "max_log_bytes": 8192}
+
+
+def test_writer_uses_spawn_context(monkeypatch, tmp_path):
+    class _RecordingMp(_MpShim):
+        def __init__(self):
+            super().__init__()
+            self.methods = []
+
+        def get_context(self, method=None):
+            self.methods.append(method)
+            return self._context
+
+    shim = _RecordingMp()
+    monkeypatch.setattr(logger_module, "mp", shim)
+    monkeypatch.setattr(logger_module, "threading", _ThreadingShim())
+
+    logger = _make_logger(tmp_path)
+    logger._ensure_writer()
+
+    assert "spawn" in shim.methods
+    assert len(shim.processes) == 1
+    process = shim.processes[0]
+    assert process.target is _writer_process_main
+    assert process.started

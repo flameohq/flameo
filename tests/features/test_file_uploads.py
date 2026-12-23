@@ -293,18 +293,24 @@ async def test_request_model_file_binding_across_endpoints(
     assert captured["file"].temp_path is None
 
 
+async def _after_task():
+    return None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("protocol", ["asgi", "rsgi"])
-async def test_response_after_runs_background_task(protocol, app_factory, asgi_client, rsgi_client):
+async def test_response_after_queues_background_task(
+    protocol, app_factory, asgi_client, rsgi_client, fake_task_broker,
+):
     client = asgi_client if protocol == "asgi" else rsgi_client
     app = app_factory()
-    finished = asyncio.Event()
+    app._task_broker__ = fake_task_broker
 
     @app.get("/after")
     async def after(req, res):
-        res.after(finished.set)
+        res.after(_after_task)
         await res.send("done")
 
     response = await client(app, path="/after")
     assert response["body"] == b"done"
-    await asyncio.wait_for(finished.wait(), timeout=2)
+    assert len(fake_task_broker.published) == 1

@@ -121,6 +121,19 @@ def _write_bytes(path: Path, content: bytes) -> None:
     path.write_bytes(content)
 
 
+def _install_packages(target: Path, requirement: str) -> None:
+    print(f"Installing {requirement}")
+    result = subprocess.run(
+        [sys.executable, "-m", "pip", "install", requirement],
+        cwd=str(target),
+    )
+    if result.returncode != 0:
+        raise CLIError(
+            f"[flameo] failed to install {requirement} "
+            f"(pip exited with {result.returncode})"
+        )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="flameo",
@@ -169,6 +182,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--templates",
         action="store_true",
         help="Generate and configure Jinja templates.",
+    )
+    project.add_argument(
+        "--install",
+        action="store_true",
+        help="Install Flameo with extras for the selected options.",
     )
 
     app = sub.add_parser(
@@ -312,6 +330,10 @@ def _startproject(args: argparse.Namespace) -> int:
             scaffold.build_index_html(args.name),
         )
 
+    requirement = scaffold.build_install_requirement(database, cache, templates)
+    if args.install:
+        _install_packages(target, requirement)
+
     print(f"Created Flameo project at {target}")
     print("  database: none" if database == "none" else f"  database: {database}")
     print("  cache:    none" if cache == "none" else f"  cache:    {cache}")
@@ -319,6 +341,10 @@ def _startproject(args: argparse.Namespace) -> int:
     print(f"  templates:{' yes' if templates else ' no'}")
     print("")
     print(f"Configuration was written to {target / '.env'}.")
+    print(
+        f"Install packages with: pip install \"{requirement}\""
+        if not args.install else f"Installed: {requirement}"
+    )
     print("Run it with: flameo run app:app --reload")
     return 0
 
@@ -709,7 +735,9 @@ def _launch_granian(forwarded: Sequence[str]) -> int:
     if not _granian_available():
         raise CLIError(
             "[flameo] Granian is a required Flameo dependency but could not be imported.\n"
-            "Reinstall Flameo:\n"
+            "Install it with:\n"
+            'pip install "granian[reload]"\n'
+            "or reinstall Flameo:\n"
             "pip install --force-reinstall flameo"
         )
     argv = [sys.executable, "-m", "granian", *forwarded]

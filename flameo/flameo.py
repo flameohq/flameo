@@ -1,11 +1,22 @@
 from enum import Enum
-import re, asyncio, os, sys, weakref, datetime, decimal, ipaddress, mimetypes, urllib.parse, inspect, warnings, time, shutil, asyncio,urllib.parse, warnings, email.utils, stat
+import re, asyncio, os, sys, weakref, datetime, decimal, ipaddress, mimetypes, urllib.parse, inspect, warnings, time, shutil, asyncio,urllib.parse, warnings, email.utils, stat, uuid, html
 from inspect import signature
 from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 
-from .cycles import RouterMap, Request, Response, RSGIResponse, _drain_finishers
+from .cycles import (
+    RouterMap,
+    Request,
+    Response,
+    RSGIResponse,
+    PayloadTooLargeError,
+    _content_disposition,
+    _is_path_within,
+    _path_has_parent_segment,
+    _resolve_static_file,
+)
 from .endpoint_cache import (
+    CacheCodec,
     EndpointCacheSpec,
     MemoryCacheStore,
     _resolve_cache,
@@ -18,7 +29,23 @@ from .validation import is_pydantic_model, validate_model, validation_error_payl
 from .models import bind_to_instance, bind_to_list
 
 from .parser import set_temp_dir
-from .logger import set_log_dir, set_max_log_bytes
+from .logger import set_log_dir, set_max_log_bytes, set_log_file_suffix, logger
+from .workers import (
+    DEFAULT_TASK_EVENT,
+    TaskDefinitionError,
+    build_broker,
+    log_task_publish_failure,
+    normalize_worker_config,
+    resolve_task,
+    serialize_envelope,
+    task_identity,
+    task_meta,
+    validate_event,
+    validate_subscribe_to,
+    validate_task_call,
+    validate_task_timeout,
+    validate_worker_count,
+)
 from .cleanup import TempSweeper, _DEFAULT_INTERVAL, _DEFAULT_THRESHOLD
 from .sessions import make_session_middleware
 from .cors import make_cors_middleware
@@ -51,12 +78,7 @@ def _static_file_metadata(path: str, size: int, mtime_ns: int):
     if not mime_type:
         mime_type = "text/plain; charset=utf-8"
     basename = os.path.basename(path) or "file"
-    ascii_fallback = basename.encode("ascii", "replace").decode("ascii")
-    encoded_star = urllib.parse.quote(basename, safe="")
-    disposition = (
-        f'inline; filename="{ascii_fallback}"; '
-        f"filename*=UTF-8''{encoded_star}"
-    ).encode("latin-1")
+    disposition = _content_disposition("inline", basename)
     etag = f'W/"{size:x}-{mtime_ns:x}"'.encode("ascii")
     last_modified = email.utils.formatdate(mtime_ns / 1_000_000_000, usegmt=True).encode("ascii")
     return mime_type.encode(), disposition, etag, last_modified
@@ -87,6 +109,24 @@ def _static_request_not_modified(req, etag: bytes, mtime_ns: int) -> bool:
         return False
 
 def _noop():
+    return None
+
+
+def _calling_module_name():
+    frame = inspect.currentframe()
+    try:
+        frame = frame.f_back if frame is not None else None
+        while frame is not None:
+            module_name = frame.f_globals.get("__name__")
+            if (
+                module_name
+                and module_name != "flameo"
+                and not module_name.startswith("flameo.")
+            ):
+                return module_name
+            frame = frame.f_back
+    finally:
+        del frame
     return None
 
 
@@ -331,6 +371,8 @@ async def _run_middlewares(mws, mw_metas, req, res, *, qm, app, state, cache=Non
     for mw, meta in zip(mws, mw_metas):
         await _call_middleware(mw, meta, req, res, qm=qm, cache=cache,
                                app=app, state=state)
+        if getattr(res, "_sent", False):
+            return
 
 
 def _make_dispatch(app, handler, mws, meta, cache_spec=None, limit_spec=None,
@@ -359,6 +401,8 @@ def _make_dispatch(app, handler, mws, meta, cache_spec=None, limit_spec=None,
                 await _run_middlewares(mws, mw_metas, req, res, qm=qm,
                                        cache=_resolve_cache(host), app=host,
                                        state=host.state)
+            if getattr(res, "_sent", False):
+                return
             if not slot_names:
                 return await handler(req, res)
             values = {"db": qm, "cache": _resolve_cache(host),
@@ -379,14 +423,19 @@ def _make_dispatch(app, handler, mws, meta, cache_spec=None, limit_spec=None,
         if mw_metas:
             await _run_middlewares(mws, mw_metas, req, res, qm=qm,
                                    cache=hcache, app=host, state=host.state)
-        key = cache_spec.key_for(req)
+        if getattr(res, "_sent", False):
+            return
+        codec = getattr(host, "_epcache_codec__", None)
+        key = cache_spec.key_for(req, codec)
         if not slot_names:
             return await cached_invoke(
-                cache_spec, scache, key, res, lambda: handler(req, res))
+                cache_spec, scache, key, res, lambda: handler(req, res),
+                codec=codec)
         values = {"db": qm, "cache": hcache, "app": host, "state": host.state}
         return await cached_invoke(
             cache_spec, scache, key, res,
-            lambda: handler(req, res, *(values[n] for n in slot_names)))
+            lambda: handler(req, res, *(values[n] for n in slot_names)),
+            codec=codec)
     return dispatch
 
 
@@ -421,17 +470,21 @@ def _make_dispatch_pydantic(app, handler, mws, meta, cache_spec=None,
         if mw_metas:
             await _run_middlewares(mws, mw_metas, req, res, qm=qm,
                                    cache=hcache, app=host, state=host.state)
+        if getattr(res, "_sent", False):
+            return None
         if cache_spec is not None:
-            key = cache_spec.key_for(req)
+            codec = getattr(host, "_epcache_codec__", None)
+            key = cache_spec.key_for(req, codec)
             if not slot_names:
                 return await cached_invoke(
                     cache_spec, scache, key, res,
-                    lambda: handler(instance, res))
+                    lambda: handler(instance, res), codec=codec)
             values = {"db": qm, "cache": hcache, "app": host,
                       "state": host.state}
             return await cached_invoke(
                 cache_spec, scache, key, res,
-                lambda: handler(instance, res, *(values[n] for n in slot_names)))
+                lambda: handler(instance, res, *(values[n] for n in slot_names)),
+                codec=codec)
         if not slot_names:
             return await handler(instance, res)
         values = {"db": qm, "cache": hcache, "app": host, "state": host.state}
@@ -450,12 +503,14 @@ async def _validate_pydantic(req, res, annotation, validate_case_sensitive=None)
         validate_case_sensitive = getattr(app_ref, "validate_case_sensitive", True)
     try:
         body_data = await req.body
-    except Exception as parse_exc:
+    except PayloadTooLargeError:
+        raise
+    except Exception:
         await res.json(
             validation_error_payload([{
                 "type": "json_invalid",
                 "loc": ["body"],
-                "msg": f"Could not parse request body: {parse_exc}",
+                "msg": "Could not parse request body",
             }]),
             status=422,
         )
@@ -571,6 +626,7 @@ def _apply_route_reg(reg):
     limit_spec = getattr(handler, "__flameo_limit_spec__", None)
     if cache_spec is not None and method_key not in ("GET", "HEAD"):
         warn_uncacheable_method(stacklevel=4)
+        cache_spec = None
 
     dispatch = _wrap_route(
         reg["owner"], handler, reg["mws"], reg["meta"],
@@ -599,7 +655,35 @@ def _apply_route_reg(reg):
     return dispatch
 
 
-def _cache_decorator(owner, router, ttl, kind):
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+
+def _normalize_cache_headers(headers, kind):
+    if headers is None:
+        return ()
+    if isinstance(headers, (str, bytes, bytearray)) or not isinstance(
+        headers, (list, tuple, set, frozenset)
+    ):
+        raise TypeError(
+            f"[flameo] @{kind}.cache headers must be a list of header names"
+        )
+    normalized = set()
+    for name in headers:
+        if not isinstance(name, str):
+            raise TypeError(
+                f"[flameo] @{kind}.cache header names must be strings"
+            )
+        cleaned = name.strip().lower()
+        if not cleaned or not _HEADER_NAME_RE.match(cleaned):
+            raise ValueError(
+                f"[flameo] @{kind}.cache headers contains an invalid "
+                f"header name: {name!r}"
+            )
+        normalized.add(cleaned)
+    return tuple(sorted(normalized))
+
+
+def _cache_decorator(owner, router, ttl, kind, headers=None):
     if callable(ttl):
         raise TypeError(
             f"[flameo] @{kind}.cache requires a ttl in seconds, e.g. "
@@ -609,9 +693,18 @@ def _cache_decorator(owner, router, ttl, kind):
         raise ValueError(
             f"[flameo] @{kind}.cache ttl must be a positive number of seconds"
         )
+    normalized_headers = _normalize_cache_headers(headers, kind)
+    if router is not None:
+        try:
+            router._has_endpoint_cache__ = True
+        except (AttributeError, TypeError):
+            pass
+    warn_owner = getattr(owner, "_warn_plaintext_cache__", None)
+    if warn_owner is not None:
+        warn_owner(stacklevel=4, kind=kind)
 
     def decorate(handler):
-        spec = EndpointCacheSpec(ttl)
+        spec = EndpointCacheSpec(ttl, normalized_headers)
         try:
             handler.__flameo_cache_spec__ = spec
         except (AttributeError, TypeError):
@@ -708,6 +801,15 @@ class CPUExecutor:
     async def run(self, func, *args):
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self.executor, func, *args)
+
+class _TaskContext:
+    __slots__ = ("_db_query_manager", "_db_pool", "_db_acquire_context")
+
+    def __init__(self):
+        self._db_query_manager = None
+        self._db_pool = None
+        self._db_acquire_context = None
+
 
 class _SQLitePool:
     def __init__(self, file_path):
@@ -1658,6 +1760,30 @@ _CACHE_DEFAULTS = {
 }
 
 
+def _normalize_task_modules(value):
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(
+        value, (list, tuple, set, frozenset)
+    ):
+        raise TypeError(
+            "[flameo] task_modules must be a list of module names"
+        )
+    modules = set()
+    for name in value:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                "[flameo] task_modules entries must be non-empty module names"
+            )
+        cleaned = name.strip()
+        if not all(part.isidentifier() for part in cleaned.split(".")):
+            raise ValueError(
+                f"[flameo] task_modules contains an invalid module name: {name!r}"
+            )
+        modules.add(cleaned)
+    return tuple(sorted(modules))
+
+
 def _validate_cache_config(config):
     if not isinstance(config, dict):
         raise ValueError("[flameo] cache_config must be a dict")
@@ -1700,12 +1826,52 @@ class Flameo:
         self._response_memory_cache = MemoryCacheStore()
         self._memory_rate_limit = MemoryCacheStore()
         self.static_middleware__ = None
+        self._app_root__ = os.path.realpath(os.getcwd())
+        self._allowed_file_dirs__ = ()
+        self._allowed_file_targets__ = ()
         
         self.not_found_handler__ = None
         self.db_config = kwargs.get("db_config")
         self.cache_config = kwargs.get("cache_config")
         if self.cache_config is not None:
             _validate_cache_config(self.cache_config)
+        cache_key = kwargs.get("cache_key")
+        if cache_key is not None:
+            if isinstance(cache_key, str):
+                valid_cache_key = bool(cache_key.strip())
+            elif isinstance(cache_key, (bytes, bytearray)):
+                valid_cache_key = bool(bytes(cache_key))
+            else:
+                valid_cache_key = False
+            if not valid_cache_key:
+                raise ValueError(
+                    "[flameo] cache_key must be a non-empty string or bytes"
+                )
+        self._cache_key__ = cache_key
+        self._plaintext_cache_warned__ = False
+        self._epcache_codec__ = (
+            CacheCodec(cache_key) if cache_key is not None else None
+        )
+        worker = kwargs.get("worker", False)
+        if not isinstance(worker, bool):
+            raise ValueError("[flameo] worker must be a boolean")
+        self.worker = worker
+        self.worker_count = validate_worker_count(kwargs.get("worker_count"))
+        self.subscribe_to = validate_subscribe_to(kwargs.get("subscribe_to"))
+        self.task_timeout = validate_task_timeout(kwargs.get("task_timeout", 300))
+        self.worker_config = kwargs.get("worker_config")
+        self._worker_config__ = normalize_worker_config(self.worker_config)
+        self._task_broker__ = None
+        self._task_registry__ = {}
+        self._task_meta_cache__ = {}
+        self._task_allowed_modules__ = set()
+        _task_caller_module = _calling_module_name()
+        if _task_caller_module:
+            self._task_allowed_modules__.add(_task_caller_module)
+        self._task_allowed_modules__.update(
+            _normalize_task_modules(kwargs.get("task_modules"))
+        )
+        self._worker_started__ = False
         self.debug = kwargs.get("debug", False)
         self.validate_case_sensitive: bool = kwargs.get("validate_case_sensitive", True)
         trust_ip = kwargs.get("trust_ip")
@@ -1809,6 +1975,8 @@ class Flameo:
         self.log_dir: str | None = kwargs.get("log_dir")
         if self.log_dir:
             set_log_dir(self.log_dir)
+        if self.worker:
+            set_log_file_suffix(f"-{os.getpid()}")
 
         # ``max_log_bytes`` is the size at which a log file rolls over to
         # the next numbered one (``flameo-YYYY-MM-DD-1.log``, ...).
@@ -2608,6 +2776,12 @@ class Flameo:
                 "[flameo] use_template() 'globals' must be a dict; got "
                 f"{type(globals).__name__}."
             )
+        raw = os.fspath(directory)
+        if not isinstance(raw, str):
+            raise TypeError("[flameo] use_template() directory must be a path string")
+        directory = os.path.realpath(
+            raw if os.path.isabs(raw) else os.path.join(self._app_root__, raw)
+        )
         self._template_env = build_environment(directory, filters)
         self._template_context = dict(globals) if globals is not None else None
 
@@ -2622,11 +2796,17 @@ class Flameo:
             )
             return True
         try:
-            cwd = os.path.abspath(os.getcwd())
-            target = os.path.abspath(directory)
-        except (TypeError, ValueError):
+            raw = os.fspath(directory)
+            if not isinstance(raw, str):
+                return False
+            base = getattr(self, "_app_root__", os.path.realpath(os.getcwd()))
+            target = os.path.realpath(
+                raw if os.path.isabs(raw) else os.path.join(base, raw)
+            )
+            cwd = os.path.realpath(os.getcwd())
+        except (TypeError, ValueError, OSError):
             return False
-        if target == cwd:
+        if target == cwd or target == base:
             warnings.warn(
                 f"[flameo] {fn_name}: refusing to mount the current working "
                 f"directory ({cwd!r}) as static root — expose a "
@@ -2635,7 +2815,22 @@ class Flameo:
                 stacklevel=3,
             )
             return True
+        if os.path.dirname(target) == target:
+            warnings.warn(
+                f"[flameo] {fn_name}: refusing to mount a filesystem root "
+                f"as static root.",
+                UserWarning,
+                stacklevel=3,
+            )
+            return True
         return False
+
+    def _resolve_static_root(self, directory: str) -> str:
+        raw = os.fspath(directory)
+        return os.path.realpath(
+            raw if os.path.isabs(raw)
+            else os.path.join(self._app_root__, raw)
+        )
 
     def use_router(self, prefix: str, router) -> None:
         
@@ -2653,6 +2848,12 @@ class Flameo:
         # A router's mounted dispatches are copies wrapped with their
         # mount prefix. Retro-patching after mounting would leave them stale.
         router._flameo_mounted__ = True
+        router_module = getattr(router, "_task_module__", None)
+        if router_module:
+            self._task_allowed_modules__.add(router_module)
+        self._task_allowed_modules__.update(
+            getattr(router, "_task_handler_modules__", ()) or ()
+        )
         norm = prefix.rstrip("/")
         if norm == "":
             norm = "/"
@@ -2712,34 +2913,103 @@ class Flameo:
                     self._docs_registry.add(record.rebased(full_path, owner_tag))
 
         
+        if getattr(router, "_has_endpoint_cache__", False):
+            self._warn_plaintext_cache__(stacklevel=3, kind="router")
+
         if hasattr(self.router, "_cache"):
             self.router._cache.clear()
 
-    def serve_static(self, url_prefix: str, directory: str):
-        url_prefix = url_prefix.rstrip("/")
-        if self._reject_cwd_static(directory, "serve_static"):
-            return
-        directory = os.path.realpath(directory)
+    add_router = use_router
 
+    def allow_file_directory(self, paths):
+        """Allow exact files or directory subtrees for file responses.
+
+        ``paths`` must be a list/tuple of strings. Relative entries resolve
+        against the project working directory captured when the app was
+        created; leading ``/`` or platform-absolute entries resolve as
+        absolute paths. Existing directories allow their entire subtree;
+        existing regular files allow only that exact canonical file.
+        """
+        if isinstance(paths, (str, bytes, bytearray, os.PathLike)) or not isinstance(paths, (list, tuple)):
+            raise TypeError(
+                "[flameo] allow_file_directory() expects a list of path strings"
+            )
+        dirs = list(self._allowed_file_dirs__)
+        targets = list(self._allowed_file_targets__)
+        for entry in paths:
+            if not isinstance(entry, str):
+                raise TypeError(
+                    "[flameo] allow_file_directory() entries must be strings"
+                )
+            if not entry or "\x00" in entry:
+                raise ValueError(
+                    "[flameo] allow_file_directory() entries must be non-empty paths"
+                )
+            raw = (
+                entry if os.path.isabs(entry)
+                else os.path.join(self._app_root__, entry)
+            )
+            try:
+                canonical = os.path.realpath(raw)
+            except (OSError, ValueError) as exc:
+                raise ValueError(
+                    f"[flameo] invalid allow_file_directory() path: {entry!r}"
+                ) from exc
+            if not os.path.exists(canonical):
+                raise ValueError(
+                    f"[flameo] allow_file_directory() path does not exist: {entry!r}"
+                )
+            if os.path.isdir(canonical):
+                if os.path.dirname(canonical) == canonical:
+                    raise ValueError(
+                        "[flameo] refusing to allowlist a filesystem root"
+                    )
+                if canonical not in dirs:
+                    dirs.append(canonical)
+            elif os.path.isfile(canonical):
+                if canonical not in targets:
+                    targets.append(canonical)
+            else:
+                raise ValueError(
+                    "[flameo] allow_file_directory() path must be a directory or regular file: "
+                    f"{entry!r}"
+                )
+        self._allowed_file_dirs__ = tuple(dirs)
+        self._allowed_file_targets__ = tuple(targets)
+
+    allow_file_dir = allow_file_directory
+
+    def _build_static_middleware(self, url_prefix: str, directory: str,
+                                 *, allow_dotfiles: bool, legacy: bool):
         async def static_middleware(req, res):
-            
-            if req.path.startswith(url_prefix):
-                rel_path = req.path[len(url_prefix):].lstrip("/")
-                file_path = os.path.realpath(os.path.join(directory, rel_path))
-                
-                if os.path.commonpath([directory, file_path]) != directory:
-                    await res.send("Access denied", status=403)
-                    return True
-                
-                try:
-                    file_stat = os.stat(file_path)
-                except OSError:
-                    await res.send("File not found", status=404)
-                    return True
-                if not stat.S_ISREG(file_stat.st_mode):
-                    await res.send("File not found", status=404)
-                    return True
+            if req.path != url_prefix and not req.path.startswith(url_prefix + "/"):
+                return False
+            method = (getattr(req, "method", "GET") or "GET").upper()
+            if method not in ("GET", "HEAD"):
+                return False
 
+            rel_path = req.path[len(url_prefix):].lstrip("/")
+            file_path, file_handle, file_stat, err = _resolve_static_file(
+                directory, rel_path, allow_dotfiles,
+            )
+            if err is not None:
+                if file_handle is not None:
+                    file_handle.close()
+                if err in ("invalid", "escape", "denied"):
+                    await res.send("Access denied", status=403)
+                elif err in ("hidden", "not_found"):
+                    await res.send(
+                        "File not found" if legacy else "Not found",
+                        status=404,
+                    )
+                else:  # not_regular (directory/device/etc.)
+                    if legacy:
+                        await res.send("File not found", status=404)
+                    else:
+                        await res.send("Forbidden", status=403)
+                return True
+
+            try:
                 mime_type, inline_disposition, etag, last_modified = _static_file_metadata(
                     file_path, file_stat.st_size, file_stat.st_mtime_ns,
                 )
@@ -2749,23 +3019,7 @@ class Flameo:
                     res.setHeader("Last-Modified", last_modified.decode("ascii"))
                     await res._send_body(b"", b"text/plain; charset=utf-8", 304)
                     return True
-                                
-                # Delegate to ``res._send_file_streaming`` so the size-tier
-                # chunking policy mirrors ``res.sendFile`` exactly:
-                #
-                #   * ``file_size < 64 KiB``  -> single ``read()`` and one
-                #     ``http.response.body`` event (the whole file in one
-                #     frame; equivalent to the ASGI single-shot path).
-                #   * ``64 KiB <= file_size < 4 MiB`` -> reads in
-                #     ``chunk_size`` slices (default 256 KiB), each shipped
-                #     as a chunked body event.
-                #   * ``file_size >= 4 MiB``  -> 1 MiB reads to amortize
-                #     syscall + executor-hop overhead.
-                #
-                # ``file_path`` has already been bounded by the directory
-                # check above, so we go one layer below ``sendFile`` to
-                # skip its ``inspect.stack``-based path-safety walk (which
-                # would otherwise see this framework file as the caller).
+
                 await res._send_file_streaming(
                     resolved_path=file_path,
                     content_type=mime_type,
@@ -2779,97 +3033,38 @@ class Flameo:
                         (b"etag", etag),
                         (b"last-modified", last_modified),
                     ),
+                    file_handle=file_handle,
                 )
                 return True
+            finally:
+                if file_handle is not None:
+                    file_handle.close()
 
-        self.static_middleware__ = static_middleware
+        return static_middleware
 
-    def use_static(self, url_prefix: str, directory: str):
-        
+    def serve_static(self, url_prefix: str, directory: str, *, allow_dotfiles: bool = False):
+        url_prefix = url_prefix.rstrip("/")
+        if self._reject_cwd_static(directory, "serve_static"):
+            return
+        if not isinstance(allow_dotfiles, bool):
+            raise TypeError("[flameo] allow_dotfiles must be a boolean")
+        directory = self._resolve_static_root(directory)
+        self.static_middleware__ = self._build_static_middleware(
+            url_prefix, directory, allow_dotfiles=allow_dotfiles, legacy=True,
+        )
+
+    def use_static(self, url_prefix: str, directory: str, *, allow_dotfiles: bool = False):
         url_prefix = url_prefix.rstrip("/")
         if self._reject_cwd_static(directory, "use_static"):
             return
-        directory = os.path.realpath(directory)
-
-        async def static_middleware(req, res):
-            # Only handle paths under our prefix. Returning ``False``
-            # tells the dispatcher loop "not mine, keep going".
-            if req.path != url_prefix and not req.path.startswith(url_prefix + "/"):
-                return False
-
-            rel_path = req.path[len(url_prefix):].lstrip("/")
-            file_path = os.path.realpath(os.path.join(directory, rel_path))
-
-            # Traversal protection: ``file_path`` must stay inside
-            # ``directory``. ``commonpath`` can raise on Windows when
-            # the resolved path crosses drives — treat that as a 403.
-            try:
-                if os.path.commonpath([directory, file_path]) != directory:
-                    await res.send("Access denied", status=403)
-                    return True
-            except ValueError:
-                await res.send("Access denied", status=403)
-                return True
-
-            try:
-                file_stat = os.stat(file_path)
-            except FileNotFoundError:
-                await res.send("Not found", status=404)
-                return True
-            except OSError:
-                await res.send("Not a file", status=403)
-                return True
-            if stat.S_ISDIR(file_stat.st_mode):
-                await res.send("Forbidden", status=403)
-                return True
-            if not stat.S_ISREG(file_stat.st_mode):
-                await res.send("Not a file", status=403)
-                return True
-
-            mime_type, inline_disposition, etag, last_modified = _static_file_metadata(
-                file_path, file_stat.st_size, file_stat.st_mtime_ns,
+        if not isinstance(allow_dotfiles, bool):
+            raise TypeError("[flameo] allow_dotfiles must be a boolean")
+        directory = self._resolve_static_root(directory)
+        self.global_middlewares.append(
+            self._build_static_middleware(
+                url_prefix, directory, allow_dotfiles=allow_dotfiles, legacy=False,
             )
-            if _static_request_not_modified(req, etag, file_stat.st_mtime_ns):
-                res.setHeader("Cache-Control", _STATIC_CACHE_CONTROL.decode("ascii"))
-                res.setHeader("ETag", etag.decode("ascii"))
-                res.setHeader("Last-Modified", last_modified.decode("ascii"))
-                await res._send_body(b"", b"text/plain; charset=utf-8", 304)
-                return True
-
-            # Delegate to ``res._send_file_streaming`` so the size-tier
-            # chunking policy mirrors ``res.sendFile`` exactly:
-            #
-            #   * ``file_size < 64 KiB``  -> single ``read()`` and one
-            #     ``http.response.body`` event (the whole file in one
-            #     frame; equivalent to the ASGI single-shot path).
-            #   * ``64 KiB <= file_size < 4 MiB`` -> reads in
-                #     ``chunk_size`` slices (default 256 KiB), each shipped
-            #     as a chunked body event.
-                #   * ``file_size >= 4 MiB``  -> 1 MiB reads to amortize
-            #     syscall + executor-hop overhead.
-            #
-            # ``file_path`` has already been bounded by the directory
-            # check above, so we go one layer below ``sendFile`` to
-            # skip its ``inspect.stack``-based path-safety walk (which
-            # would otherwise see this framework file as the caller).
-            file_size = file_stat.st_size
-            await res._send_file_streaming(
-                resolved_path=file_path,
-                content_type=mime_type,
-                status=200,
-                chunk_size=256 * 1024,
-                file_size=file_size,
-                extra_headers=(
-                    (b"content-disposition", inline_disposition),
-                    (b"x-content-type-options", b"nosniff"),
-                    (b"cache-control", _STATIC_CACHE_CONTROL),
-                    (b"etag", etag),
-                    (b"last-modified", last_modified),
-                ),
-            )
-            return True
-
-        self.global_middlewares.append(static_middleware)
+        )
 
 
     def use_session(self, **options):
@@ -2954,7 +3149,24 @@ class Flameo:
         self.not_found_handler__ = handler
         return handler
 
-    def cache(self, ttl=None):
+    def _allow_task_module__(self, handler):
+        module = getattr(handler, "__module__", None)
+        if module:
+            self._task_allowed_modules__.add(module)
+
+    def _warn_plaintext_cache__(self, stacklevel=2, kind="app"):
+        if self._cache_key__ is not None or self._plaintext_cache_warned__:
+            return
+        self._plaintext_cache_warned__ = True
+        warnings.warn(
+            f"[flameo] @{kind}.cache() was used without Flameo(cache_key=...); "
+            "cached responses are stored unencrypted. Pass cache_key=... to "
+            "encrypt them.",
+            UserWarning,
+            stacklevel=stacklevel,
+        )
+
+    def cache(self, ttl=None, headers=None):
         """Cache an endpoint response for ``ttl`` seconds.
 
         Place above the route decorator::
@@ -2964,8 +3176,18 @@ class Flameo:
             async def items(req, res): ...
 
         The cache decorator can also be placed below the route decorator.
+
+        ``headers`` optionally lists request header names (e.g.
+        ``["accept-language"]``) whose values become part of the cache
+        key, so requests with different header values do not share a
+        cached response. Header names are case-insensitive; missing and
+        empty values are distinct.
+
+        Set ``Flameo(cache_key=...)`` to encrypt cached responses and
+        header-value digests. Without it entries are stored unencrypted
+        and using this decorator emits a warning.
         """
-        return _cache_decorator(self, None, ttl, "app")
+        return _cache_decorator(self, None, ttl, "app", headers=headers)
 
     def limit(self, count, seconds, key_function=None, *, key_func=None):
         """Limit requests to an endpoint within a fixed time window.
@@ -3055,10 +3277,13 @@ class Flameo:
             # when it is applied. Middlewares may be supplied up front.
             def decorator(handler):
                 meta = _handler_meta(handler)
+                self._allow_task_module__(handler)
                 spec = getattr(handler, "__flameo_cache_spec__", None)
                 limit_spec = getattr(handler, "__flameo_limit_spec__", None)
                 if spec is not None:
                     _warn_if_uncacheable(method)
+                    if method.upper() not in ("GET", "HEAD"):
+                        spec = None
                 dispatch = _wrap_route(self, handler, middlewares, meta,
                                        cache_spec=spec, limit_spec=limit_spec,
                                        route_method=method, route_path=path)
@@ -3083,10 +3308,13 @@ class Flameo:
         handler = rest[-1]
         route_mws = middlewares + rest[:-1]
         meta = _handler_meta(handler)
+        self._allow_task_module__(handler)
         spec = getattr(handler, "__flameo_cache_spec__", None)
         limit_spec = getattr(handler, "__flameo_limit_spec__", None)
         if spec is not None:
             _warn_if_uncacheable(method)
+            if method.upper() not in ("GET", "HEAD"):
+                spec = None
         dispatch = _wrap_route(self, handler, route_mws, meta,
                                cache_spec=spec, limit_spec=limit_spec,
                                route_method=method, route_path=path)
@@ -3134,10 +3362,176 @@ class Flameo:
     async def run_cpu_task(self, func, *args):
         return await self.cpu_executor.run(func, *args)
 
+    def _get_task_broker__(self):
+        if self._task_broker__ is None:
+            self._task_broker__ = build_broker(self._worker_config__)
+        return self._task_broker__
+
+    def _prepare_task__(self, fn, args, kwargs, event):
+        event = validate_event(event)
+        try:
+            meta = task_meta(fn)
+            path, _module, _qualname, _root = task_identity(fn)
+            validate_task_call(fn, args, kwargs, meta)
+        except TypeError as exc:
+            raise TypeError(str(exc)) from exc
+
+        task_id = uuid.uuid4().hex
+        envelope = {
+            "id": task_id,
+            "event": event,
+            "task": path,
+            "args": list(args),
+            "kwargs": dict(kwargs),
+            "created_at": time.time(),
+        }
+        body = serialize_envelope(envelope)
+        self._task_registry__[path] = fn
+        self._task_meta_cache__[path] = meta
+        broker = self._get_task_broker__()
+
+        async def _publish():
+            try:
+                await broker.publish(event, task_id, path, body)
+            except Exception as exc:
+                log_task_publish_failure(event, task_id, path, exc)
+                raise
+
+        return _publish
+
+    async def _handle_task__(self, payload):
+        task_path = payload.get("task")
+        if not task_path:
+            raise TaskDefinitionError("[flameo] task payload has no task path")
+
+        try:
+            fn = resolve_task(
+                task_path,
+                self._task_registry__,
+                allowed_modules=self._task_allowed_modules__,
+            )
+            meta = self._task_meta_cache__.get(task_path)
+            if meta is None:
+                meta = task_meta(fn)
+                self._task_meta_cache__[task_path] = meta
+            args = payload.get("args", [])
+            kwargs = payload.get("kwargs", {})
+            if not isinstance(args, list) or not isinstance(kwargs, dict):
+                raise TaskDefinitionError(
+                    "[flameo] task payload args/kwargs are malformed"
+                )
+            validate_task_call(fn, args, kwargs, meta)
+        except TaskDefinitionError:
+            raise
+        except TypeError as exc:
+            raise TaskDefinitionError(str(exc)) from exc
+
+        injected = {}
+        ctx = _TaskContext()
+        raised = None
+        try:
+            if meta.takes_db:
+                if not self.db_config or self.DB_POOL is None:
+                    raise TaskDefinitionError(
+                        "[flameo] background task requires 'db' but "
+                        "db_config is not configured"
+                    )
+                db = await _acquire_request_qm(ctx, self.DB_POOL)
+                if db is None:
+                    raise TaskDefinitionError(
+                        "[flameo] background task requires 'db' but "
+                        "no database pool is available"
+                    )
+                injected["db"] = db
+            if meta.takes_cache:
+                if not self.cache_config or self.CACHE is None:
+                    raise TaskDefinitionError(
+                        "[flameo] background task requires 'cache' but "
+                        "cache_config is not configured"
+                    )
+                injected["cache"] = self.CACHE
+            await fn(*args, **kwargs, **injected)
+        except BaseException as exc:
+            raised = exc
+            raise
+        finally:
+            await _release_request_qm(ctx, raised)
+
+    async def _start_task_broker__(self):
+        if not (self.worker or self._worker_config__.get("driver") == "rabbitmq"):
+            return
+        broker = self._get_task_broker__()
+        try:
+            await broker.start()
+        except Exception as exc:
+            message = str(exc)
+            if not message.startswith("[flameo]"):
+                message = f"[flameo] {message}"
+            print(message, file=sys.stderr, flush=True)
+            logger.error(
+                "[flameo] task broker startup failed: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+            raise
+
+    async def start_workers(self):
+        if not self.worker or self._worker_started__:
+            return
+        await self._start_task_broker__()
+        broker = self._get_task_broker__()
+        events = tuple(
+            dict.fromkeys((DEFAULT_TASK_EVENT, *self.subscribe_to))
+        )
+        try:
+            await broker.start_consumers(
+                events,
+                self._handle_task__,
+                self.worker_count,
+                self.task_timeout,
+            )
+        except Exception as exc:
+            logger.error(
+                "[flameo] background worker startup failed: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+            raise
+        self._worker_started__ = True
+
+    async def stop_workers(self):
+        if not self._worker_started__:
+            return
+        broker = self._task_broker__
+        if broker is not None:
+            await broker.stop_consumers()
+        self._worker_started__ = False
+
+    async def _shutdown_task_broker__(self):
+        broker = self._task_broker__
+        self._task_broker__ = None
+        if broker is not None:
+            await broker.close()
+
     async def __call__(self, scope, receive, send=None):
-        if scope['type'] == "lifespan":
+        scope_type = (
+            scope.get("type") if hasattr(scope, "get")
+            else getattr(scope, "type", None)
+        )
+        if scope_type == "lifespan":
             await self.lifespan(scope, receive, send)
             return
+        if scope_type == "websocket":
+            if send is not None:
+                await send({"type": "websocket.close", "code": 1008})
+                return
+            raise RuntimeError(
+                "[flameo] websocket scopes require a send callable"
+            )
+        if scope_type != "http":
+            raise ValueError(
+                f"[flameo] unsupported ASGI scope type: {scope_type!r}"
+            )
 
         if self._shutting_down:
             await send({
@@ -3157,6 +3551,21 @@ class Flameo:
                 await self._handle_asgi_hot(req, res)
             finally:
                 req._res = None
+        except PayloadTooLargeError as e:
+            if not res._response_started:
+                try:
+                    await res.send(str(e), status=e.status)
+                except Exception:
+                    pass
+            elif not res._sent:
+                try:
+                    await send({
+                        "type": "http.response.body",
+                        "body": b"",
+                    })
+                except Exception:
+                    pass
+            return
         except Exception as e:
             if self.debug:
                 # Print the real exception (not ``repr(e)`` which for
@@ -3232,12 +3641,19 @@ class Flameo:
         
         if self.db_config or self.cache_config:
             self._rsgi_init_task__ = loop.create_task(self._init_db_pool_async__())
-        elif self._startup_handlers or self._temp_sweeper is not None:
+        elif (
+            self._startup_handlers
+            or self._temp_sweeper is not None
+            or self.worker
+            or self._worker_config__.get("driver") == "rabbitmq"
+        ):
             self._rsgi_init_task__ = loop.create_task(self._rsgi_startup_async__())
 
     async def _rsgi_startup_async__(self):
         await self._start_temp_sweeper()
+        await self._start_task_broker__()
         await self._run_startup_hooks()
+        await self.start_workers()
 
     async def _init_db_pool_async__(self):
         
@@ -3246,8 +3662,10 @@ class Flameo:
             await self.init_cache_pool()
             await self.run_cpu_task(_noop)
             await self._start_temp_sweeper()
+            await self._start_task_broker__()
             
             await self._run_startup_hooks()
+            await self.start_workers()
         except BaseException:
             # Leave the task in its failed state so ``__rsgi__`` re-raises.
             raise
@@ -3271,6 +3689,8 @@ class Flameo:
                 await self._handle_asgi_hot(req, res)
             finally:
                 req._res = None
+        except PayloadTooLargeError as e:
+            await res.send(str(e), status=e.status)
         except Exception as e:
             if self.debug:
                 import traceback, sys
@@ -3287,6 +3707,7 @@ class Flameo:
             await res.send(b"Internal Server Error", status=500)
 
         if self._shutting_down:
+            await self.stop_workers()
             if self._active_requests:
                 await asyncio.gather(*self._active_requests, return_exceptions=True)
             # Run user shutdown hooks before tearing the pool down, the
@@ -3295,6 +3716,7 @@ class Flameo:
             await self.shutdown_db_pool()
             await self.shutdown_cache_pool()
             await self.disable_temp_cleanup()
+            await self._shutdown_task_broker__()
 
         
         if getattr(res, "_streamed", False):
@@ -3400,14 +3822,11 @@ class Flameo:
                 try:
                     await _release_request_qm(req, request_exc)
                 finally:
-                    # Drain any res.finish() callbacks. Covers the case
-                    # where a handler raised BEFORE reaching res.send/json
-                    # (so the in-_send_body drain never fired) -- the
-                    # finishers still run via ensure_future. No-op when
-                    # _send_body already drained (idempotent: we pop the
-                    # list on first drain).
-                    if res._finishers__:
-                        _drain_finishers(res)
+                    try:
+                        await res._flush_tasks()
+                    except Exception:
+                        pass
+                    res._drain_local_finishers()
 
     async def _send_default_not_found(self, req, res):
         """404 response.
@@ -3422,7 +3841,7 @@ class Flameo:
         handler that forgot to end the response still produces a
         response — we never double-send.
         """
-        if res._sent:
+        if getattr(res, "_sent", False):
             return
         custom = self.not_found_handler__
         if custom is not None:
@@ -3435,8 +3854,8 @@ class Flameo:
             if res._sent:
                 return
 
-        method = getattr(req, "method", "GET") or "GET"
-        path = getattr(req, "path", "/") or "/"
+        method = html.escape(str(getattr(req, "method", "GET") or "GET"), quote=True)
+        path = html.escape(str(getattr(req, "path", "/") or "/"), quote=True)
         body = (
             "<!DOCTYPE html>\n"
             "<html lang=\"en\">\n"
@@ -3466,33 +3885,54 @@ class Flameo:
         while True:
             event = await receive()
             if event['type'] == "lifespan.startup":
-                await self.init_db_pool()
-                await self.init_cache_pool()
-                await self.run_cpu_task(_noop)
-                # Cleanup is enabled by default; if the sweeper was
-                # configured before the loop started, start it now so
-                # its startup pass also covers leftovers.
-                await self._start_temp_sweeper()
-                await self._run_startup_hooks()
+                try:
+                    await self.init_db_pool()
+                    await self.init_cache_pool()
+                    await self.run_cpu_task(_noop)
+                    # Cleanup is enabled by default; if the sweeper was
+                    # configured before the loop started, start it now so
+                    # its startup pass also covers leftovers.
+                    await self._start_temp_sweeper()
+                    await self._start_task_broker__()
+                    await self._run_startup_hooks()
+                    await self.start_workers()
+                except BaseException as exc:
+                    await send({
+                        "type": "lifespan.startup.failed",
+                        "message": str(exc),
+                    })
+                    return
                 await send({"type": "lifespan.startup.complete"})
             elif event['type'] == "lifespan.shutdown":
-                self._shutting_down = True
-                if self._active_requests:
-                    await asyncio.gather(*self._active_requests, return_exceptions=True)
-                # User shutdown hooks first — they may still want the DB
-                # pool alive (e.g. flush a buffer, close a channel) so
-                # they run *before* ``shutdown_db_pool``.
-                await self._run_shutdown_hooks()
-                await self.shutdown_db_pool()
-                await self.shutdown_cache_pool()
-                # Cancels the sweeper task. No-op if cleanup was
-                # explicitly disabled.
-                await self.disable_temp_cleanup()
+                try:
+                    self._shutting_down = True
+                    await self.stop_workers()
+                    if self._active_requests:
+                        await asyncio.gather(
+                            *self._active_requests, return_exceptions=True,
+                        )
+                    # User shutdown hooks first — they may still want the DB
+                    # pool alive (e.g. flush a buffer, close a channel) so
+                    # they run *before* ``shutdown_db_pool``.
+                    await self._run_shutdown_hooks()
+                    await self.shutdown_db_pool()
+                    await self.shutdown_cache_pool()
+                    # Cancels the sweeper task. No-op if cleanup was
+                    # explicitly disabled.
+                    await self.disable_temp_cleanup()
+                    await self._shutdown_task_broker__()
+                except BaseException as exc:
+                    await send({
+                        "type": "lifespan.shutdown.failed",
+                        "message": str(exc),
+                    })
+                    return
                 await send({"type": "lifespan.shutdown.complete"})
                 break
             
 class Router:
-    """Modular route group, mounted onto a parent app via ``app.use_router``.
+    """Modular route group, mounted onto a parent app via ``app.use_router``
+    or its ``app.add_router`` alias.
     
     Runs on top  Flameo's middleware / route pipeline:
 
@@ -3559,8 +3999,16 @@ class Router:
         # prefixes the paths and tags them with this router's title).
         self._docs_registry = DocsRegistry()
         self._flameo_mounted__ = False
+        self._has_endpoint_cache__ = False
+        self._task_module__ = _calling_module_name()
+        self._task_handler_modules__ = set()
 
-    def cache(self, ttl=None):
+    def _record_task_handler_module__(self, handler):
+        module = getattr(handler, "__module__", None)
+        if module:
+            self._task_handler_modules__.add(module)
+
+    def cache(self, ttl=None, headers=None):
         """Cache a router endpoint response for ``ttl`` seconds.
 
         Example::
@@ -3568,8 +4016,11 @@ class Router:
             @router.cache(ttl=100)
             @router.get("/items")
             async def items(req, res): ...
+
+        ``headers`` optionally lists request header names whose values
+        become part of the cache key (see ``Flameo.cache``).
         """
-        return _cache_decorator(None, self, ttl, "router")
+        return _cache_decorator(None, self, ttl, "router", headers=headers)
 
     def limit(self, count, seconds, key_function=None, *, key_func=None):
         """Limit requests to a router endpoint within a fixed time window.
@@ -3632,10 +4083,13 @@ class Router:
         if len(rest) == 0:
             def decorator(handler):
                 meta = _handler_meta(handler)
+                self._record_task_handler_module__(handler)
                 spec = getattr(handler, "__flameo_cache_spec__", None)
                 limit_spec = getattr(handler, "__flameo_limit_spec__", None)
                 if spec is not None:
                     _warn_if_uncacheable(method)
+                    if method.upper() not in ("GET", "HEAD"):
+                        spec = None
                 dispatch = _wrap_route(None, handler, middlewares, meta,
                                        cache_spec=spec, limit_spec=limit_spec,
                                        route_method=method, route_path=path)
@@ -3663,10 +4117,13 @@ class Router:
         handler = rest[-1]
         route_mws = middlewares + rest[:-1]
         meta = _handler_meta(handler)
+        self._record_task_handler_module__(handler)
         spec = getattr(handler, "__flameo_cache_spec__", None)
         limit_spec = getattr(handler, "__flameo_limit_spec__", None)
         if spec is not None:
             _warn_if_uncacheable(method)
+            if method.upper() not in ("GET", "HEAD"):
+                spec = None
         dispatch = _wrap_route(None, handler, route_mws, meta,
                                cache_spec=spec, limit_spec=limit_spec,
                                route_method=method, route_path=path)
@@ -3777,14 +4234,31 @@ _base64 = None
 
 
 def _resolve_upload_path(directory: str, name: str) -> Path:
+    raw_name = os.fspath(name)
+    if isinstance(raw_name, bytes):
+        raw_name = os.fsdecode(raw_name)
+    if (
+        not isinstance(raw_name, str)
+        or not raw_name
+        or "\x00" in raw_name
+        or _path_has_parent_segment(raw_name)
+    ):
+        raise ValueError("[flameo] upload name must stay inside the upload directory")
+    try:
+        drive, _tail = os.path.splitdrive(raw_name)
+    except (TypeError, ValueError):
+        raise ValueError("[flameo] upload name must stay inside the upload directory")
+    if drive and not os.path.isabs(raw_name):
+        raise ValueError("[flameo] upload name must stay inside the upload directory")
     root = os.path.realpath(directory)
     try:
-        target = os.path.realpath(os.path.join(root, os.path.normpath(str(name))))
-        inside = os.path.commonpath([root, target]) == root
+        target = os.path.realpath(
+            raw_name if os.path.isabs(raw_name)
+            else os.path.join(root, os.path.normpath(raw_name))
+        )
     except (OSError, ValueError):
-        inside = False
-        target = None
-    if not inside:
+        raise ValueError("[flameo] upload name must stay inside the upload directory")
+    if not _is_path_within(target, root):
         raise ValueError("[flameo] upload name must stay inside the upload directory")
     return Path(target)
 

@@ -24,6 +24,10 @@ from flameo.flameo import CacheType
 from flameo.cycles import Request, Response
 
 
+async def _noop_task():
+    return None
+
+
 def _forty_two():
     return 40 + 2
 
@@ -1027,22 +1031,18 @@ async def test_finalize_errors_are_swallowed(app_factory, asgi_client):
 
 
 @pytest.mark.asyncio
-async def test_finishers_run_when_handler_raises(app_factory, asgi_client):
+async def test_finishers_run_when_handler_raises(app_factory, asgi_client, fake_task_broker):
     app = app_factory()
-    ran = []
+    app._task_broker__ = fake_task_broker
 
     @app.get("/fail")
     async def fail(req, res):
-        res.finish(lambda: ran.append("cleaned"))
+        res.finish(_noop_task)
         raise RuntimeError("kaput")
 
     result = await asgi_client(app, path="/fail")
     assert result["status"] == 500
-    for _ in range(50):
-        if ran:
-            break
-        await asyncio.sleep(0.01)
-    assert ran == ["cleaned"]
+    assert len(fake_task_broker.published) == 1
 
 
 @pytest.mark.asyncio

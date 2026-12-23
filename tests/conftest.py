@@ -7,6 +7,36 @@ import pytest
 from flameo import Flameo
 
 
+class FakeTaskBroker:
+    def __init__(self):
+        self.published = []
+        self.started = False
+        self.consumer_events = None
+        self.stopped = False
+
+    async def start(self):
+        self.started = True
+
+    async def publish(self, event, task_id, task_path, body):
+        self.published.append(
+            {"event": event, "task_id": task_id, "task": task_path, "body": body}
+        )
+
+    async def start_consumers(self, events, handler, concurrency, task_timeout):
+        self.consumer_events = tuple(events)
+
+    async def stop_consumers(self, timeout=30.0):
+        self.stopped = True
+
+    async def close(self):
+        self.stopped = True
+
+
+@pytest.fixture
+def fake_task_broker():
+    return FakeTaskBroker()
+
+
 @pytest.fixture
 def app_factory():
     apps = []

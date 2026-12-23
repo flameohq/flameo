@@ -423,7 +423,7 @@ def test_spec_resolve_and_key():
 
 
 def test_warn_uncacheable():
-    with pytest.warns(UserWarning, match="Caching may not work"):
+    with pytest.warns(UserWarning, match="Caching is disabled"):
         warn_uncacheable_method()
 
 
@@ -434,8 +434,8 @@ def test_entry_codec_roundtrip_and_bytes_and_bad():
     assert _decode_entry(bytes(payload)) == entry
     assert _decode_entry("garbage!!!") is None
     assert _decode_entry('{"s":200}') is None
-    import orjson
-    bad = orjson.dumps({"s": 200, "h": [], "ct": "text/plain", "b": "!!!notb64!!!"})
+    import fastsimdjson
+    bad = fastsimdjson.dumpb({"s": 200, "h": [], "ct": "text/plain", "b": "!!!notb64!!!"})
     assert _decode_entry(bad) is None
 
 
@@ -572,7 +572,7 @@ async def test_cached_invoke_hit_and_miss_and_errors():
         def __init__(self):
             self._header_map = {}
             self._app = FakeApp()
-            self._sent = True
+            self._sent = False
             self._streamed = False
             self._streaming = False
             self._cache_capture__ = None
@@ -660,3 +660,47 @@ async def test_endpoint_cache_skips_non2xx_and_cookie_routes(app_factory, asgi_c
     r1 = await asgi_client(app, path="/ck")
     r2 = await asgi_client(app, path="/ck")
     assert r2["headers"]["x-flameo-cache"] == ["MISS"]
+
+
+def test_decode_session_verifies_signature_before_json_parse(monkeypatch):
+    secret = "secret-key-0123456789"
+    payload = b'{"ts":123,"data":{"x":1}}'
+    payload_b64 = sess._b64url_encode(payload)
+    value = f"{payload_b64}.{sess._b64url_encode(b'\x00' * 32)}"
+
+    called = []
+
+    def fake_loads(*args, **kwargs):
+        called.append(True)
+        return {}
+
+    monkeypatch.setattr(sess.json, "loads", fake_loads)
+    assert sess._decode_session(secret, value, None) is None
+    assert called == []
+
+
+def test_decode_session_length_cap():
+    assert sess._decode_session("secret-key-0123456789", "x" * 9000, None) is None
+
+
+@pytest.mark.asyncio
+async def test_cached_invoke_skips_when_already_sent():
+    spec = EndpointCacheSpec(30)
+    store = MemoryCacheStore()
+    key = "k-sent"
+    await store.set(
+        key, _encode_entry((200, [], "text/plain", b"body")), ex=60,
+    )
+
+    class SentRes:
+        _sent = True
+        _cache_capture__ = None
+
+    called = []
+
+    async def invoke():
+        called.append(True)
+        return "ran"
+
+    assert await cached_invoke(spec, store, key, SentRes(), invoke) is None
+    assert called == []

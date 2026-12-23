@@ -34,6 +34,33 @@ def test_duplicate_static_route_replaces_previous_handler():
     assert routes.match("GET", "/same")[0] is second
 
 
+def test_trailing_slash_alias_for_static_and_dynamic_routes():
+    routes = RouterMap()
+    static_handler = object()
+    dynamic_handler = object()
+    root_handler = object()
+    routes.add_route("GET", "/users", static_handler)
+    routes.add_route("GET", "/items/{item_id:int}", dynamic_handler)
+    routes.add_route("GET", "/teams/", static_handler)
+    routes.add_route("GET", "/", root_handler)
+
+    assert routes.match("GET", "/users/")[0] is static_handler
+    assert routes.match("GET", "/teams")[0] is static_handler
+    assert routes.match("GET", "/items/7/")[0] is dynamic_handler
+    assert routes.match("GET", "/items/7/")[1]["item_id"] == 7
+    assert routes.match("GET", "/")[0] is root_handler
+    assert routes.match("GET", "//")[0] is None
+
+
+def test_trailing_slash_exact_route_wins():
+    routes = RouterMap()
+    plain, slashed = object(), object()
+    routes.add_route("GET", "/users", plain)
+    routes.add_route("GET", "/users/", slashed)
+    assert routes.match("GET", "/users")[0] is plain
+    assert routes.match("GET", "/users/")[0] is slashed
+
+
 @pytest.mark.asyncio
 async def test_memory_cache_expiry_json_increment_and_nx(monkeypatch):
     import flameo.endpoint_cache as cache_module

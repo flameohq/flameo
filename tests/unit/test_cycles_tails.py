@@ -79,11 +79,11 @@ def header_dict(events):
 
 
 def patch_safe_path(monkeypatch, path):
-    monkeypatch.setattr(
-        cycles,
-        "_resolve_safe_path",
-        lambda _p: (str(path), str(path.parent), None),
-    )
+    async def fake_safe_resolve(res, _path, *, caller_label):
+        handle = open(path, "rb")
+        return str(path), handle, path.stat().st_size, None
+
+    monkeypatch.setattr(cycles, "_safe_resolve_for_file", fake_safe_resolve)
 
 
 class FakeStream:
@@ -702,8 +702,12 @@ async def test_rsgi_download_default_filename(app_factory, tmp_path, monkeypatch
     headers = dict(res._hdr)
     assert 'filename="hello.txt"' in headers["content-disposition"]
 
-    monkeypatch.setattr(cycles, "_resolve_safe_path", lambda _p: ("", "", None))
-    monkeypatch.setattr(cycles, "_read_whole_file", lambda _p: b"data")
+    import io
+
+    async def fake_safe_resolve(res, _path, *, caller_label):
+        return "", io.BytesIO(b"data"), 4, None
+
+    monkeypatch.setattr(cycles, "_safe_resolve_for_file", fake_safe_resolve)
     res2 = RSGIResponse(app=app)
     await res2.download("anything")
     assert 'filename="download"' in dict(res2._hdr)["content-disposition"]
