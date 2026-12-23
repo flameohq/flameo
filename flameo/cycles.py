@@ -162,6 +162,35 @@ def _json_default(obj):
 def _json_dumps(data):
     return fastsimdjson.dumpb(data, default=_json_default)
 
+
+_MAX_JSON_DEPTH = 512
+
+
+def _check_json_depth(data: bytes) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for byte in data:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == 0x5C:
+                escaped = True
+            elif byte == 0x22:
+                in_string = False
+            continue
+        if byte == 0x22:
+            in_string = True
+        elif byte in (0x5B, 0x7B):
+            depth += 1
+            if depth > _MAX_JSON_DEPTH:
+                raise ValueError(
+                    f"JSON request body exceeds maximum nesting depth of {_MAX_JSON_DEPTH}"
+                )
+        elif byte in (0x5D, 0x7D):
+            depth -= 1
+
+
 UUID_RE = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 
 # Sentinel for lazy-cache lookups (distinguishes "not present" from a
@@ -1659,6 +1688,7 @@ class Request:
                 # ``req.body`` for JSON don't blow up.
                 return {}, {}
             try:
+                _check_json_depth(body_bytes)
                 return fastsimdjson.loads(body_bytes), {}
             except (ValueError, RecursionError) as exc:
                 # Translate parse errors into a framework-level
