@@ -158,6 +158,29 @@ except ImportError:  # pragma: no cover - numpy is a test-only dependency
     _np = None
 
 
+_JSON_STRING_RE = re.compile(rb'"(?:[^"\\]|\\.)*"')
+_JSON_BRACKET_RE = re.compile(rb"[\[\]{}]")
+_MAX_JSON_DEPTH = 1024
+
+
+def _check_json_depth(body_bytes):
+    # fastsimdjson's depth limit/fallback varies by version and CPU (some
+    # runners accept 100k-deep arrays until C stack overflow). Reject nesting
+    # deeper than 1024 deterministically before recursive decoding runs.
+    # Short-circuits as soon as the limit is exceeded, so normal payloads
+    # are only scanned once in C (regex) plus a tiny bracket loop.
+    cleaned = _JSON_STRING_RE.sub(b"", body_bytes)
+    depth = 0
+    for match in _JSON_BRACKET_RE.finditer(cleaned):
+        ch = cleaned[match.start()]
+        if ch in (91, 123):  # '[' or '{'
+            depth += 1
+            if depth > _MAX_JSON_DEPTH:
+                raise ValueError(f"JSON nesting exceeds {_MAX_JSON_DEPTH} levels")
+        elif depth > 0:
+            depth -= 1
+
+
 def _json_default(obj):
     """fastsimdjson ``default=`` callback for non-native types."""
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
@@ -1781,6 +1804,7 @@ class Request:
                 # ``req.body`` for JSON don't blow up.
                 return {}, {}
             try:
+                _check_json_depth(body_bytes)
                 return fastsimdjson.loads(body_bytes), {}
             except (ValueError, RecursionError) as exc:
                 # Translate parse errors into a framework-level

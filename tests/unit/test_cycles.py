@@ -757,6 +757,24 @@ def test_request_parse_body_content_types(tmp_path, monkeypatch):
         {},
     )
 
+
+def test_json_depth_limit_guard(monkeypatch):
+    import fastsimdjson
+    import flameo.cycles as cycles
+
+    cycles._check_json_depth(b"]}}[]{}")
+
+    quoted = b'{"s": "' + (b"[" * 5000) + b'"}'
+    assert request_with_body(quoted, "application/json").parse_body()[0]["s"] == "[" * 5000
+
+    def forbidden_loads(*args, **kwargs):
+        raise AssertionError("deep JSON must be rejected before parsing")
+
+    monkeypatch.setattr(fastsimdjson, "loads", forbidden_loads)
+    too_deep = b"[" * (cycles._MAX_JSON_DEPTH + 1) + b"]" * (cycles._MAX_JSON_DEPTH + 1)
+    with pytest.raises(ValueError, match="JSON nesting exceeds"):
+        request_with_body(too_deep, "application/json").parse_body()
+
     multipart = (
         b"--multi\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\n"
         b"hello\r\n--multi\r\n"
