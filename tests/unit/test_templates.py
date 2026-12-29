@@ -527,5 +527,75 @@ async def test_html_templates_are_autoescaped(app_factory, asgi_client, tmp_path
 
     html_response = await asgi_client(app, path="/html")
     assert html_response["body"] == b"&lt;b&gt;"
+    # M5: autoescape is fail-closed now — every extension escapes
+    # unless the value is explicitly marked safe (Django-style).
     txt_response = await asgi_client(app, path="/txt")
-    assert txt_response["body"] == b"<b>"
+    assert txt_response["body"] == b"&lt;b&gt;"
+
+
+# ---------------- M5: fail-closed autoescaping ------------------------
+# The old select_autoescape(["html", "xml"]) left .htm and every unknown
+# extension (default=False) silently unescaped -> XSS on those templates.
+
+async def test_autoescape_covers_htm_xhtml_and_unknown_extensions(
+    tmp_path, template_state,
+):
+    directory = make_templates(tmp_path)
+    payload = "<script>alert(1)</script>"
+    expected = "&lt;script&gt;alert(1)&lt;/script&gt;"
+    names = ("page.htm", "doc.xhtml", "mail.tpl", "noext")
+    for name in names:
+        (directory / name).write_text("{{ value }}", encoding="utf-8")
+
+    env = templates.build_environment(str(directory))
+    for name in names:
+        out = await templates.render_template(env, name, {"value": payload})
+        assert out == expected, name
+
+
+async def test_autoescape_html_regression_and_safe_optout(
+    tmp_path, template_state,
+):
+    directory = make_templates(tmp_path)
+    (directory / "page.html").write_text("{{ value }}", encoding="utf-8")
+    (directory / "trusted.htm").write_text(
+        "{{ value | safe }}", encoding="utf-8",
+    )
+
+    env = templates.build_environment(str(directory))
+    # .html keeps escaping (regression guard for the old behaviour).
+    assert await templates.render_template(
+        env, "page.html", {"value": "<b>"},
+    ) == "&lt;b&gt;"
+    # |safe remains the explicit opt-out — even on a .htm template.
+    assert await templates.render_template(
+        env, "trusted.htm", {"value": "<b>ok</b>"},
+    ) == "<b>ok</b>"
+
+
+@pytest.mark.asyncio
+async def test_autoescape_applies_through_res_render_and_to_string(
+    app_factory, asgi_client, tmp_path, template_state,
+):
+    directory = make_templates(tmp_path)
+    (directory / "evil.htm").write_text("{{ value }}", encoding="utf-8")
+
+    # Path 1: res.render() end to end.
+    app = app_factory()
+    app.use_template(str(directory))
+
+    @app.get("/evil")
+    async def evil(req, res):
+        await res.render("evil.htm", {"value": "<script>alert(1)</script>"})
+
+    response = await asgi_client(app, path="/evil")
+    assert response["status"] == 200
+    assert b"<script>" not in response["body"]
+    assert b"&lt;script&gt;" in response["body"]
+
+    # Path 2: template_to_string() (email/string rendering helper).
+    from flameo import template_to_string
+
+    assert template_to_string(
+        "evil.htm", {"value": "<b>x</b>"},
+    ) == "&lt;b&gt;x&lt;/b&gt;"

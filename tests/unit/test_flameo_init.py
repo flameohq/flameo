@@ -744,3 +744,25 @@ async def test_cache_warn_and_filters_imperative_form(app_factory, asgi_client):
     assert cached["body"] == b"imp"
     assert (await asgi_client(app, path="/filtered"))["body"] == b"f"
     assert (await asgi_client(app, path="/imp-filtered"))["body"] == b"g"
+
+
+def test_task_key_validation():
+    # M6: task_key mirrors cache_key's validation and normalizes to bytes.
+    from flameo import Flameo
+
+    with pytest.raises(ValueError, match="task_key"):
+        Flameo(task_key="")
+    with pytest.raises(ValueError, match="task_key"):
+        Flameo(task_key="   ")
+    with pytest.raises(ValueError, match="task_key"):
+        Flameo(task_key=123)
+    with pytest.raises(ValueError, match="task_key"):
+        Flameo(task_key=b"")
+
+    assert Flameo(
+        task_key="s3cret-key-0123456789",
+    )._task_signing_key__ == b"s3cret-key-0123456789"
+    assert Flameo(
+        task_key=b"bytes-key-0123456789",
+    )._task_signing_key__ == b"bytes-key-0123456789"
+    assert Flameo()._task_signing_key__ is None

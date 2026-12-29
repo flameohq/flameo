@@ -3,6 +3,7 @@ import importlib
 import json
 import sqlite3
 import sys
+import warnings
 from pathlib import Path
 
 import pytest
@@ -307,7 +308,20 @@ async def test_exhausted_task_is_failed_and_logged(
 
         response = await asgi_client(app, path="/fail")
         assert response["body"] == b"queued"
-        await _wait_for(lambda: len(FAIL_STATE) == 3)
+        # Wait for the terminal row state: FAIL_STATE hits 3 when the
+        # third attempt STARTS, but the row only flips processing ->
+        # failed after that attempt raises and the worker commits the
+        # failure bookkeeping — reading the rows too early catches
+        # 'processing' under load.
+        def _exhausted():
+            rows_now = _task_rows(tmp_path)
+            return (
+                len(FAIL_STATE) == 3
+                and len(rows_now) == 1
+                and rows_now[0][3] == "failed"
+            )
+
+        await _wait_for(_exhausted)
         rows = _task_rows(tmp_path)
         assert len(rows) == 1
         assert rows[0][3] == "failed"
@@ -465,3 +479,154 @@ async def test_lifespan_starts_and_stops_workers(app_factory, tmp_path, monkeypa
     ]
     assert app._worker_started__ is False
     assert app._task_broker__ is None
+
+
+# ---------------- M6: task_key signed envelopes -----------------------
+
+_TASK_KEY = "task-key-0123456789"
+
+
+def _spy_publish(app):
+    """Capture the serialized body of the next published envelope."""
+    broker = app._get_task_broker__()
+    captured = {}
+    original = broker.publish
+
+    async def spy(event, task_id, task_path, body):
+        captured["body"] = body
+        return await original(event, task_id, task_path, body)
+
+    broker.publish = spy
+    return captured
+
+
+@pytest.mark.asyncio
+async def test_task_key_signs_published_envelopes(
+    app_factory, asgi_client, tmp_path, monkeypatch,
+):
+    # M6: with task_key=... every published envelope carries an HMAC the
+    # worker can verify; tampering with the payload invalidates it.
+    monkeypatch.chdir(tmp_path)
+    app = app_factory(task_key=_TASK_KEY)
+    captured = _spy_publish(app)
+
+    @app.get("/go")
+    async def go(req, res):
+        res.finish(add_task, 1, 2)
+        await res.send("queued")
+
+    response = await asgi_client(app, path="/go")
+    assert response["body"] == b"queued"
+
+    payload = json.loads(captured["body"])
+    assert len(payload["sig"]) == 64
+    key = _TASK_KEY.encode()
+    assert workers.verify_envelope(payload, key) is True
+
+    payload["args"] = [999]
+    assert workers.verify_envelope(payload, key) is False
+    del payload["sig"]
+    assert workers.verify_envelope(payload, key) is False
+
+
+@pytest.mark.asyncio
+async def test_without_task_key_publishes_unsigned(
+    app_factory, asgi_client, tmp_path, monkeypatch,
+):
+    # Backward compatibility: no task_key → no sig field, exactly the
+    # legacy wire format.
+    monkeypatch.chdir(tmp_path)
+    app = app_factory()
+    captured = _spy_publish(app)
+
+    @app.get("/go")
+    async def go(req, res):
+        res.finish(add_task, 1, 2)
+        await res.send("queued")
+
+    await asgi_client(app, path="/go")
+    payload = json.loads(captured["body"])
+    assert "sig" not in payload
+
+
+@pytest.mark.asyncio
+async def test_task_key_end_to_end_worker_executes(
+    app_factory, asgi_client, tmp_path, monkeypatch,
+):
+    # Signed publish → worker verifies → task runs (the happy path must
+    # not be broken by verification).
+    monkeypatch.chdir(tmp_path)
+    RESULTS.clear()
+    app = app_factory(worker=True, task_key=_TASK_KEY)
+    await app.start_workers()
+    try:
+        @app.get("/go")
+        async def go(req, res):
+            res.finish(add_task, 1, 2)
+            await res.send("queued")
+
+        response = await asgi_client(app, path="/go")
+        assert response["body"] == b"queued"
+        await _wait_for(lambda: RESULTS == [3])
+    finally:
+        await _stop_app(app)
+
+
+@pytest.mark.asyncio
+async def test_worker_drops_tampered_envelope(
+    app_factory, asgi_client, tmp_path, monkeypatch,
+):
+    # Corrupt the signature in the stored payload: the worker must mark
+    # the row failed and never execute the task.
+    monkeypatch.chdir(tmp_path)
+    RESULTS.clear()
+    app = app_factory(worker=True, task_key=_TASK_KEY)
+
+    @app.get("/go")
+    async def go(req, res):
+        res.finish(add_task, 1, 2)
+        await res.send("queued")
+
+    await asgi_client(app, path="/go")
+
+    conn = sqlite3.connect(tmp_path / workers.DEFAULT_SQLITE_FILENAME)
+    row = conn.execute(
+        "SELECT id, payload FROM flameo_background_tasks"
+    ).fetchone()
+    payload = json.loads(row[1])
+    payload["sig"] = "0" * 64
+    conn.execute(
+        "UPDATE flameo_background_tasks SET payload = ? WHERE id = ?",
+        (json.dumps(payload), row[0]),
+    )
+    conn.commit()
+    conn.close()
+
+    await app.start_workers()
+    try:
+        await _wait_for(
+            lambda: any(r[3] == "failed" for r in _task_rows(tmp_path)),
+        )
+        assert RESULTS == []
+    finally:
+        await _stop_app(app)
+
+
+@pytest.mark.asyncio
+async def test_worker_without_task_key_warns_once(
+    app_factory, tmp_path, monkeypatch,
+):
+    # Unsigned operation keeps working but warns once so the trust
+    # boundary is explicit.
+    monkeypatch.chdir(tmp_path)
+    app = app_factory(worker=True)
+
+    with pytest.warns(UserWarning, match="unsigned"):
+        await app.start_workers()
+    await app.stop_workers()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        await app.start_workers()
+    assert not [w for w in caught if "unsigned" in str(w.message)]
+    await _stop_app(app)

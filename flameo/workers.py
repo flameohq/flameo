@@ -1,6 +1,9 @@
 import asyncio
+import hashlib
+import hmac
 import importlib
 import inspect
+import json
 import math
 import os
 import re
@@ -177,6 +180,52 @@ def serialize_envelope(envelope):
             f"{MAX_TASK_PAYLOAD_BYTES} bytes"
         )
     return body
+
+
+def _canonical_envelope(envelope) -> bytes:
+    """Stable byte form of an envelope for HMAC signing/verification.
+
+    Key order and serializer differences must not matter: both sides
+    canonicalise the *parsed* Python dict with stdlib ``json`` (fixed
+    separators, sorted keys, ASCII-safe), so a signature produced over
+    the pre-serialization dict verifies over the round-tripped one.
+    """
+    return json.dumps(
+        envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ).encode("utf-8")
+
+
+def sign_envelope(envelope, key) -> str:
+    """HMAC-SHA256 hex digest over the envelope minus any ``sig`` field.
+
+    The same function backs :func:`verify_envelope` (verification just
+    re-computes the digest), so sign and verify can never drift apart.
+    """
+    if isinstance(key, str):
+        key = key.encode("utf-8")
+    material = {k: v for k, v in envelope.items() if k != "sig"}
+    return hmac.new(
+        key, _canonical_envelope(material), hashlib.sha256,
+    ).hexdigest()
+
+
+def verify_envelope(payload, key) -> bool:
+    """True when ``payload`` carries a valid ``sig`` for ``key``.
+
+    Unsigned, malformed or tampered payloads fail closed. Called by the
+    brokers right before the handler runs — the broker is a trust
+    boundary, so queue writers must not be able to forge invocations.
+    """
+    if not isinstance(payload, dict):
+        return False
+    sig = payload.get("sig")
+    if not isinstance(sig, str) or not sig:
+        return False
+    try:
+        expected = sign_envelope(payload, key)
+    except Exception:
+        return False
+    return hmac.compare_digest(sig, expected)
 
 
 def derive_import_root(filename, module):
@@ -642,7 +691,8 @@ class SQLiteBroker:
         except asyncio.TimeoutError:
             pass
 
-    async def _worker_loop(self, events, handler, task_timeout, worker_id):
+    async def _worker_loop(self, events, handler, task_timeout, worker_id,
+                           verify=None):
         while not self._stopping.is_set():
             self._notify.clear()
             try:
@@ -658,6 +708,21 @@ class SQLiteBroker:
             try:
                 payload = fastsimdjson.loads(row["payload"])
             except Exception as exc:
+                log_task_failure(
+                    {"id": row["id"]},
+                    attempts=row["attempts"],
+                    worker_id=worker_id,
+                    exc=exc,
+                    non_retryable=True,
+                )
+                await self._safe_fail(row["id"], exc, row["attempts"], True)
+                continue
+
+            # M6: verify the envelope signature before the handler runs
+            # when the app was built with task_key=... . Unsigned or
+            # tampered rows fail closed: marked failed, never executed.
+            if verify is not None and not verify(payload):
+                exc = ValueError("invalid background task envelope signature")
                 log_task_failure(
                     {"id": row["id"]},
                     attempts=row["attempts"],
@@ -708,7 +773,8 @@ class SQLiteBroker:
                 heartbeat.cancel()
                 await asyncio.gather(heartbeat, return_exceptions=True)
 
-    async def start_consumers(self, events, handler, concurrency, task_timeout):
+    async def start_consumers(self, events, handler, concurrency, task_timeout,
+                              verify=None):
         await self.start()
         await self._sweep_stale()
         self._stopping = asyncio.Event()
@@ -716,7 +782,8 @@ class SQLiteBroker:
             worker_id = f"{os.getpid()}:{uuid.uuid4().hex}"
             self._worker_ids.add(worker_id)
             task = asyncio.create_task(
-                self._worker_loop(events, handler, task_timeout, worker_id)
+                self._worker_loop(events, handler, task_timeout, worker_id,
+                                  verify)
             )
             self._worker_tasks.append(task)
 
@@ -923,7 +990,7 @@ class RabbitMQBroker:
             return
         await message.ack()
 
-    async def _consume(self, message, handler, task_timeout):
+    async def _consume(self, message, handler, task_timeout, verify=None):
         task = asyncio.current_task()
         if task is not None:
             self._inflight.add(task)
@@ -944,6 +1011,34 @@ class RabbitMQBroker:
                         "[flameo] invalid background task message: %s: %s",
                         type(exc).__name__,
                         exc,
+                    )
+                    await message.nack(requeue=False)
+                    return
+
+                # M6: the attempts header is publisher-controlled. Honest
+                # publishers only ever send 1..max_attempts (initial
+                # publish = 1, retry = attempts+1 <= max, dead-letter
+                # keeps the value), so anything else is forged or buggy.
+                # Dropping (not clamping) also keeps failure routing off
+                # the undeclared _retry_queue_name(event, 0) path, which
+                # used to nack(requeue=True) in a hot loop.
+                if not 1 <= attempts <= self.max_attempts:
+                    logger.error(
+                        "[flameo] dropping background task message: "
+                        "x-flameo-attempts=%r out of range (1..%d)",
+                        attempts, self.max_attempts,
+                    )
+                    await message.nack(requeue=False)
+                    return
+
+                # M6: verify the envelope signature before anything runs
+                # when the app was built with task_key=... . Unsigned or
+                # tampered queue messages are dropped (fail closed).
+                if verify is not None and not verify(payload):
+                    logger.error(
+                        "[flameo] dropping background task message with "
+                        "invalid envelope signature: id=%s task=%s",
+                        payload.get("id"), payload.get("task"),
                     )
                     await message.nack(requeue=False)
                     return
@@ -984,7 +1079,8 @@ class RabbitMQBroker:
             if task is not None:
                 self._inflight.discard(task)
 
-    async def start_consumers(self, events, handler, concurrency, task_timeout):
+    async def start_consumers(self, events, handler, concurrency, task_timeout,
+                              verify=None):
         await self.start()
         self._stopping = asyncio.Event()
         self._semaphore = asyncio.Semaphore(concurrency)
@@ -993,7 +1089,7 @@ class RabbitMQBroker:
             queue = await self._declare_topology(event)
 
             async def _callback(message, _handler=handler):
-                await self._consume(message, _handler, task_timeout)
+                await self._consume(message, _handler, task_timeout, verify)
 
             tag = await queue.consume(_callback, no_ack=False)
             self._consumer_queues.append((queue, tag))

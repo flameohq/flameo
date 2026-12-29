@@ -294,6 +294,40 @@ def test_writer_process_writes_records_to_daily_file(tmp_path):
     assert "flameo.<unknown>:0" in text
 
 
+def test_writer_process_sanitizes_hostile_messages(tmp_path):
+    # M7: CR/LF in a message must not create a second (forged) record
+    # and ESC must not reach the file — both become visible escapes.
+    log_dir = tmp_path / "logs"
+    records = queue.Queue()
+    records.put(_payload(
+        "task failed\n2024-05-06 12:00:00,000 [INFO] flameo.fake - all ok"
+        "\r\n[ERROR] forged\x1b[31mred\x1b[0m\tend",
+        level=logging.ERROR,
+    ))
+    records.put(_payload("args %s", args=("carry\r\n\x1b[2Jcontrol",)))
+    records.put(None)
+
+    _writer_process_main(str(log_dir), records, max_bytes=1024 * 1024)
+
+    files = sorted(log_dir.glob("*.log"))
+    assert files
+    text = files[0].read_text(encoding="utf-8")
+
+    # No raw CR/LF/ESC/TAB/ BEL inside the records — one line each.
+    assert "\r" not in text
+    assert "\x1b" not in text
+    assert "\t" not in text
+    assert "\x07" not in text
+    # The forged INFO line exists only as an escaped continuation.
+    assert "\n2024-05-06 12:00:00,000 [INFO] flameo.fake" not in text
+    assert r"\n2024-05-06 12:00:00,000 [INFO] flameo.fake" in text
+    assert r"\x1b[31mred" in text
+    # args are folded in BEFORE sanitization
+    assert r"carry\r\n\x1b[2Jcontrol" in text
+    # exactly one physical line per record
+    assert len(text.splitlines()) == 2
+
+
 def test_writer_process_appends_file_suffix(tmp_path):
     log_dir = tmp_path / "logs"
     records = queue.Queue()

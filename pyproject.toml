@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flameo"
-version = "0.2.0"
+version = "1.0.0"
 description = "An asynchronous Python web framework with ASGI and RSGI support"
 readme = "README.md"
 authors = [
@@ -26,7 +26,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 classifiers = [
-  "Development Status :: 3 - Alpha",
+  "Development Status :: 5 - Production/Stable",
   "Framework :: AsyncIO",
   "Intended Audience :: Developers",
   "Operating System :: OS Independent",

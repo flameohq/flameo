@@ -713,6 +713,13 @@ async def test_rsgi_download_default_filename(app_factory, tmp_path, monkeypatch
     assert 'filename="download"' in dict(res2._hdr)["content-disposition"]
 
 
+async def test_rsgi_text_alias(app_factory):
+    res = RSGIResponse(app=app_factory())
+    await res.text("plain")
+    assert res._body == b"plain"
+    assert dict(res._hdr)["content-type"].startswith("text/plain")
+
+
 async def test_rsgi_write_streaming_no_transport(app_factory):
     app = app_factory()
     res = RSGIResponse(app=app)

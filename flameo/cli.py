@@ -37,6 +37,7 @@ _DB_LABELS = {
     "sqlite": "SQLite",
     "postgresql": "PostgreSQL",
     "mysql": "MySQL",
+    "mariadb": "MariaDB",
     "oracle": "Oracle",
     "mongodb": "MongoDB",
 }

@@ -1,4 +1,4 @@
-import asyncio, fastsimdjson, re, sys, os, mimetypes, uuid, inspect, functools, stat, contextlib
+import asyncio, fastsimdjson, re, sys, os, mimetypes, uuid, inspect, functools, stat, contextlib, ipaddress
 import dataclasses
 import heapq
 from datetime import date, datetime, time, timezone
@@ -31,6 +31,29 @@ class PayloadTooLargeError(ValueError):
         super().__init__(
             f"Request body exceeds maximum size of {max_body} bytes"
         )
+
+
+class TooManyPartsError(PayloadTooLargeError):
+    """Multipart body carries more parts than ``MAX_MULTIPART_PARTS``.
+
+    Subclasses ``PayloadTooLargeError`` so the existing 413 handling in
+    both entry points (and the ``_validate_pydantic`` re-raise) catches
+    it unchanged; only the message differs, because the base class text
+    talks about byte size rather than part count.
+    """
+
+    def __init__(self, limit):
+        self.max_body = limit
+        ValueError.__init__(
+            self, f"[flameo] Too many multipart parts (limit {limit})"
+        )
+
+
+class ClientDisconnectError(ConnectionError):
+    """Raised when the ASGI peer disconnects while the body is being read."""
+
+    status = 499
+    code = "client_disconnect"
 
 
 _HEADER_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
@@ -161,35 +184,6 @@ def _json_default(obj):
 
 def _json_dumps(data):
     return fastsimdjson.dumpb(data, default=_json_default)
-
-
-_MAX_JSON_DEPTH = 512
-
-
-def _check_json_depth(data: bytes) -> None:
-    depth = 0
-    in_string = False
-    escaped = False
-    for byte in data:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif byte == 0x5C:
-                escaped = True
-            elif byte == 0x22:
-                in_string = False
-            continue
-        if byte == 0x22:
-            in_string = True
-        elif byte in (0x5B, 0x7B):
-            depth += 1
-            if depth > _MAX_JSON_DEPTH:
-                raise ValueError(
-                    f"JSON request body exceeds maximum nesting depth of {_MAX_JSON_DEPTH}"
-                )
-        elif byte in (0x5D, 0x7D):
-            depth -= 1
-
 
 UUID_RE = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 
@@ -806,6 +800,80 @@ def _last_forwarded(value: str) -> str:
     return parts[-1] if parts else ""
 
 
+# Strict authority charset for a Host header we are willing to trust.
+# Deliberately excludes "@", "/", "\", whitespace and control bytes so
+# values like "evil.com@good.com" or "good.com/../../evil" can never be
+# mistaken for a different authority than the one that was validated.
+_HOST_RE = re.compile(r"[A-Za-z0-9._\-:\[\]]+")
+
+
+def _normalize_trusted_host(pattern) -> str:
+    """Canonicalize one ``trusted_hosts`` entry (validated at config time).
+
+    Returns ``"*"`` for the explicit allow-all marker, a lowercase exact
+    host (``example.com``, ``127.0.0.1``, ``[::1]``), or a lowercase
+    leading-dot wildcard (``.example.com``, matching the apex domain and
+    every subdomain). Raises ``ValueError`` on anything else so a typo
+    can never silently widen or deaden the policy.
+    """
+    p = str(pattern).strip().lower()
+    if p == "*":
+        return "*"
+    wildcard = False
+    if p.startswith("*."):
+        wildcard = True
+        p = p[2:]
+    elif p.startswith("."):
+        wildcard = True
+        p = p[1:]
+    p = _strip_port(p)
+    if not p:
+        raise ValueError("empty host pattern")
+    if "*" in p:
+        raise ValueError("wildcard only allowed as a leading '*.'")
+    if ":" in p:
+        # Left with a colon after port-stripping: must be an IPv6
+        # literal. Re-bracket it so it matches the ``[::1]`` form that
+        # Host headers carry.
+        inner = p[1:-1] if p.startswith("[") and p.endswith("]") else p
+        try:
+            p = f"[{ipaddress.ip_address(inner)}]"
+        except ValueError:
+            raise ValueError(f"not a valid IPv6 literal: {p!r}") from None
+    else:
+        if ".." in p or p.startswith(".") or p.endswith("."):
+            raise ValueError(f"malformed host pattern: {p!r}")
+        if not re.fullmatch(r"[a-z0-9._\-]+", p):
+            raise ValueError(f"invalid host characters in {p!r}")
+    return f".{p}" if wildcard else p
+
+
+def _host_allowed(host_header: str, trusted_hosts) -> bool:
+    """True when ``host_header`` may supply ``req.hostname`` / ``req.url``.
+
+    Fail closed: empty ``trusted_hosts`` (the default) never trusts the
+    header, ``"*"`` trusts any syntactically sane host (explicit
+    opt-out). Everything else must pass the authority charset check and
+    match an exact pattern or a leading-dot wildcard (which also covers
+    the apex domain).
+    """
+    if not trusted_hosts:
+        return False
+    raw = (host_header or "").strip()
+    if not raw or not _HOST_RE.fullmatch(raw):
+        return False
+    if "*" in trusted_hosts:
+        return True
+    host = _strip_port(raw).lower()
+    for pat in trusted_hosts:
+        if pat.startswith("."):
+            if host == pat[1:] or host.endswith(pat):
+                return True
+        elif host == pat:
+            return True
+    return False
+
+
 _LIST_HEADER_NAMES = frozenset({
     "cache-control", "pragma", "forwarded", "via", "te",
     "if-none-match", "if-match", "link",
@@ -1404,7 +1472,7 @@ class Request:
         "scope", "receive",
         "method", "path", "params",
         "_query_raw", "_body", "_cache", "_files", "_lazy", "_max_body",
-        "_recv_is_callable", "_trust_ip", "_peer_ip",
+        "_recv_is_callable", "_trust_ip", "_peer_ip", "_trusted_hosts",
         "_upload_files",
         # Set by the session middleware (``app.use_session``) when
         # the request hits a route. Kept in a slot so the per-request
@@ -1431,12 +1499,16 @@ class Request:
     })
 
     def __init__(self, scope: Dict[str, Any], receive: Any, max_body_size: int,
-                 trust_ip=()) -> None:
+                 trust_ip=(), trusted_hosts=()) -> None:
         # Hot path: avoid allocating anything we don't need for `/hello`.
         self.scope = scope
         self.receive = receive
         self._max_body = max_body_size
         self._trust_ip = frozenset(trust_ip)
+        # Normalized patterns from Flameo(trusted_hosts=...). Empty means
+        # "never trust the Host header" (fail closed). ``"*"`` means the
+        # app explicitly opted out of host validation.
+        self._trusted_hosts = frozenset(trusted_hosts)
         client = getattr(scope, "client", None) if hasattr(scope, "method") else scope.get("client")
         self._peer_ip = _client_address(client)
 
@@ -1523,6 +1595,22 @@ class Request:
         if not self._trust_ip:
             return False
         return self._peer_ip.strip("[]") in self._trust_ip
+
+    def _host_rejected(self) -> bool:
+        """True when a present Host header fails ``trusted_hosts`` validation.
+
+        Called by the ASGI/RSGI entry points to answer with 400 before
+        routing. With no ``trusted_hosts`` configured the header is
+        ignored rather than rejected (fail closed: hostname/url come
+        from ``scope["server"]``), and a missing header is always
+        allowed so HTTP/1.0-style requests keep working.
+        """
+        if not self._trusted_hosts or "*" in self._trusted_hosts:
+            return False
+        host_header = self.headers.get("host", "")
+        if not host_header:
+            return False
+        return not _host_allowed(host_header, self._trusted_hosts)
 
     # -------- per-property computation ---------------------------------
     def _compute(self, name: str) -> Any:
@@ -1621,7 +1709,12 @@ class Request:
         # via __getattr__), which is exactly when the cost is justified.
         headers = self.headers
         host_header = headers.get("host", "")
-        if host_header:
+        # M1: the Host header only wins over scope["server"] when the
+        # app explicitly allowed it via trusted_hosts (fail closed by
+        # default) -- otherwise req.hostname / req.url (and anything
+        # built from them, e.g. password-reset links) would be
+        # attacker-controlled.
+        if host_header and _host_allowed(host_header, self._trusted_hosts):
             host = _strip_port(host_header) or host
             if host_header.startswith("["):
                 end = host_header.find("]")
@@ -1688,7 +1781,6 @@ class Request:
                 # ``req.body`` for JSON don't blow up.
                 return {}, {}
             try:
-                _check_json_depth(body_bytes)
                 return fastsimdjson.loads(body_bytes), {}
             except (ValueError, RecursionError) as exc:
                 # Translate parse errors into a framework-level
@@ -1810,7 +1902,10 @@ class Request:
                     except Exception:
                         return
                     if isinstance(msg, dict):
-                        if msg.get("type") != "http.request":
+                        msg_type = msg.get("type")
+                        if msg_type == "http.disconnect":
+                            raise ClientDisconnectError()
+                        if msg_type != "http.request":
                             continue
                         chunk = msg.get("body", b"") or b""
                         more = bool(msg.get("more_body", False))
@@ -1867,19 +1962,23 @@ class Request:
                 break
 
             if isinstance(msg, dict):
-                if msg["type"] == "http.request":
-                    chunk = msg.get("body", b"") or b""
-                    # Per-chunk cap: a single chunk larger than the entire
-                    # budget is rejected immediately rather than buffered.
-                    if len(chunk) > max_body:
-                        raise PayloadTooLargeError(max_body)
-                    running_total += len(chunk)
-                    # Cumulative cap across all chunks.
-                    if running_total > max_body:
-                        raise PayloadTooLargeError(max_body)
-                    chunks.append(chunk)
-                    if not msg.get("more_body", False):
-                        break
+                msg_type = msg.get("type")
+                if msg_type == "http.disconnect":
+                    raise ClientDisconnectError()
+                if msg_type != "http.request":
+                    continue
+                chunk = msg.get("body", b"") or b""
+                # Per-chunk cap: a single chunk larger than the entire
+                # budget is rejected immediately rather than buffered.
+                if len(chunk) > max_body:
+                    raise PayloadTooLargeError(max_body)
+                running_total += len(chunk)
+                # Cumulative cap across all chunks.
+                if running_total > max_body:
+                    raise PayloadTooLargeError(max_body)
+                chunks.append(chunk)
+                if not msg.get("more_body", False):
+                    break
             elif isinstance(msg, (bytes, bytearray)):
                 chunk = msg or b""
                 if not chunk:
@@ -2774,6 +2873,9 @@ class Response:
         body = text.encode() if isinstance(text, str) else text
         await self._send_body(body, b"text/plain; charset=utf-8", status if status is not None else self._status)
 
+    async def text(self, text, status: int = None):
+        await self.send(text, status)
+
     async def export(self, body, filename: str, headers: dict = None):
         """Send ``body`` as a file download.
 
@@ -3336,6 +3438,11 @@ class RSGIResponse:
     __slots__ = ("_hdr", "_sent", "_body", "_status", "_sendFile",
                  "_download", "_attachment__", "_chunks", "_wrote_head", "_ended", "_req",
                  "_streamed", "_streaming", "_proto", "_transport", "_app",
+                 # Bytes actually written to the streaming transport
+                 # (sendFile/download/static large-file path). Keeps the
+                 # access log honest: ``_body`` stays empty when the
+                 # response streamed, so ``len(_body)`` would log 0.
+                 "_streamed_size",
                  # Set by the session middleware (``app.use_session``)
                  # with the per-request cookie commit callable.
                  "_finalize_session__",
@@ -3411,6 +3518,7 @@ class RSGIResponse:
         
         self._streamed = False
         self._streaming = False
+        self._streamed_size = 0
         self._proto = proto
         self._transport = None
         self._ended = False
@@ -3841,6 +3949,10 @@ class RSGIResponse:
             return
         body = data.encode() if isinstance(data, str) else data
         await self._send_body(body, b"text/plain; charset=utf-8", status if status is not None else self._status)
+
+    async def text(self, data: str | bytes, status: int = None) -> None:
+        await self.send(data, status)
+
     async def export(self, body, filename: str, headers: dict = None) -> None:
         """RSGI mirror of :meth:`Response.export`.
 
@@ -3991,32 +4103,145 @@ class RSGIResponse:
                                    chunk_size: int, file_size,
                                    extra_headers: tuple, file_handle=None):
         """RSGI counterpart of ``Response._send_file_streaming``.
+
+        Mirrors the ASGI size-range policy so a multi-GB file never
+        lands in RAM:
+
+        * HEAD            -> headers only, body never read.
+        * known < 64 KiB  -> one bounded buffered read (keeps the
+                             ``proto=None`` synthesis/test path and the
+                             buffered gzip funnel in ``__rsgi__``).
+        * otherwise       -> stream through the RSGI ``response_stream``
+                             transport in adaptive chunks (1 MiB for
+                             >= 4 MiB files), with optional per-chunk
+                             compression — one chunk of memory at a
+                             time instead of the whole file.
         """
         loop = asyncio.get_running_loop()
         is_head = (getattr(self._req, "method", "GET") or "GET").upper() == "HEAD"
-        if is_head:
-            body = b""
-        elif file_handle is not None:
-            body = await loop.run_in_executor(None, _read_open_file, file_handle)
+
+        def _base_headers():
+            out = [
+                (str(k), str(v)) for k, v in self._hdr
+                if str(k).lower() not in ("content-type", "content-length")
+            ]
+            out.append(("content-type", content_type.decode("latin-1")))
+            return out
+
+        def _apply_extras(out):
+            for k, v in extra_headers:
+                key = k.decode("latin-1")
+                value = v.decode("latin-1")
+                out = [(hk, hv) for hk, hv in out if hk.lower() != key.lower()]
+                out.append((key, value))
+            if not any(hk.lower() == "x-content-type-options" for hk, _ in out):
+                out.append(("x-content-type-options", "nosniff"))
+            return out
+
+        small = file_size is not None and file_size < 64 * 1024
+        can_stream = (
+            self._proto is not None
+            and hasattr(self._proto, "response_stream")
+        )
+
+        # ---------------- buffered path ----------------------------------
+        if is_head or small or not can_stream:
+            if is_head:
+                body = b""
+            elif file_handle is not None:
+                body = await loop.run_in_executor(None, _read_open_file, file_handle)
+            else:
+                body = await loop.run_in_executor(None, _read_whole_file, resolved_path)
+
+            await self._flush_tasks()
+            self._body = body
+            self._status = status
+            headers = _base_headers()
+            if file_size is not None:
+                headers.append(("content-length", str(len(body) if not is_head else file_size)))
+            self._hdr = _apply_extras(headers)
+            self._sent = True
+            return
+
+        # ---------------- streaming path ---------------------------------
+        # Compression gate — same funnel the ASGI streaming path uses
+        # (enable_gzip / gzip_min_size / compressible type / negotiated
+        # codec). ``file_size is None`` opts out inside the factory.
+        app = self._app
+        if app is not None:
+            stream_encoding, stream_factory = app.stream_compress_factory(
+                self._req, content_type, file_size,
+            )
         else:
-            body = await loop.run_in_executor(None, _read_whole_file, resolved_path)
+            stream_encoding, stream_factory = None, None
+        use_stream_compress = stream_encoding is not None
+
+        self._status = status
+        headers = _base_headers()
+        if file_size is not None and not use_stream_compress:
+            # Raw stream: the exact byte count is known, pin it.
+            # Compressed streams omit it (only known at the end) and
+            # rely on HTTP/1.1 chunked transfer, like ASGI.
+            headers.append(("content-length", str(file_size)))
+        headers = _apply_extras(headers)
+        if use_stream_compress:
+            headers.append(("content-encoding", stream_encoding))
+            if not any(hk.lower() == "vary" for hk, _ in headers):
+                headers.append(("vary", "Accept-Encoding"))
+        self._hdr = headers
 
         await self._flush_tasks()
-        self._body = body
-        self._status = status
-        headers = [
-            (str(k), str(v)) for k, v in self._hdr
-            if str(k).lower() not in ("content-type", "content-length")
-        ]
-        headers.append(("content-type", content_type.decode("latin-1")))
-        if file_size is not None:
-            headers.append(("content-length", str(len(body) if not is_head else file_size)))
-        for k, v in extra_headers:
-            key = k.decode("latin-1")
-            value = v.decode("latin-1")
-            headers = [(hk, hv) for hk, hv in headers if hk.lower() != key.lower()]
-            headers.append((key, value))
-        if not any(str(k).lower() == "x-content-type-options" for k, _ in headers):
-            headers.append(("x-content-type-options", "nosniff"))
-        self._hdr = headers
-        self._sent = True
+        # Snapshots ``_hdr`` into the transport and flips ``_streamed`` /
+        # ``_sent`` so ``__rsgi__`` returns None instead of re-emitting
+        # the body buffered.
+        await self._ensure_stream_transport()
+        transport = self._transport
+        if transport is None:  # pragma: no cover - proto checked above
+            raise RuntimeError(
+                "[flameo] RSGI response_stream transport unavailable"
+            )
+
+        # Adaptive chunk size — same tiers as the ASGI implementation.
+        if file_size is None:
+            effective_chunk = chunk_size
+        elif file_size >= 4 * 1024 * 1024:
+            effective_chunk = 1024 * 1024
+        else:
+            effective_chunk = chunk_size
+
+        try:
+            f_cm = file_handle if file_handle is not None else open(resolved_path, "rb")
+            with f_cm as f:
+                read_chunk = functools.partial(f.read, effective_chunk)
+                if use_stream_compress:
+                    compress_fn, finalize, codec_header = stream_factory()
+                    if codec_header:
+                        self._streamed_size += len(codec_header)
+                        await transport.send_bytes(codec_header)
+                    while True:
+                        chunk = await loop.run_in_executor(None, read_chunk)
+                        if not chunk:
+                            break
+                        # Per-chunk deflate runs in the executor so the
+                        # event loop stays free (mirror of ASGI).
+                        wire = await loop.run_in_executor(
+                            None, compress_fn, chunk,
+                        )
+                        if wire:
+                            self._streamed_size += len(wire)
+                            await transport.send_bytes(wire)
+                    trailer = await loop.run_in_executor(None, finalize)
+                    if trailer:
+                        self._streamed_size += len(trailer)
+                        await transport.send_bytes(trailer)
+                else:
+                    while True:
+                        chunk = await loop.run_in_executor(None, read_chunk)
+                        if not chunk:
+                            break
+                        self._streamed_size += len(chunk)
+                        await transport.send_bytes(chunk)
+        finally:
+            # Drop the transport so Granian finalises the response
+            # (mirrors ``RSGIResponse.end()``).
+            self._transport = None

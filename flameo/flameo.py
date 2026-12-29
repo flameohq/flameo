@@ -10,8 +10,10 @@ from .cycles import (
     Response,
     RSGIResponse,
     PayloadTooLargeError,
+    ClientDisconnectError,
     _content_disposition,
     _is_path_within,
+    _normalize_trusted_host,
     _path_has_parent_segment,
     _resolve_static_file,
 )
@@ -29,7 +31,7 @@ from .validation import is_pydantic_model, validate_model, validation_error_payl
 from .models import bind_to_instance, bind_to_list
 
 from .parser import set_temp_dir
-from .logger import set_log_dir, set_max_log_bytes, set_log_file_suffix, logger
+from .logger import set_log_dir, set_max_log_bytes, set_log_file_suffix, logger, _sanitize_log_text
 from .workers import (
     DEFAULT_TASK_EVENT,
     TaskDefinitionError,
@@ -38,6 +40,7 @@ from .workers import (
     normalize_worker_config,
     resolve_task,
     serialize_envelope,
+    sign_envelope,
     task_identity,
     task_meta,
     validate_event,
@@ -45,6 +48,13 @@ from .workers import (
     validate_task_call,
     validate_task_timeout,
     validate_worker_count,
+    verify_envelope,
+)
+from .schedulers import (
+    build_scheduler_spec,
+    log_scheduler_failure,
+    run_scheduler,
+    validate_scheduler_options,
 )
 from .cleanup import TempSweeper, _DEFAULT_INTERVAL, _DEFAULT_THRESHOLD
 from .sessions import make_session_middleware
@@ -63,12 +73,40 @@ _db_driver = None
 _db_type = None
 _python_to_oracle_type = {}
 _oracle_cursor_type = None
+_oracle_lib_dir = None
 _max_body_size = 10 * 1024 * 1024  # 10 MiB
 _COMPRESSION_TO_THREAD = 64 * 1024
 _STATIC_CACHE_CONTROL = b"public, max-age=0, must-revalidate"
 _CANCEL_EXCEPTIONS = (asyncio.CancelledError, KeyboardInterrupt, SystemExit)
 
 version__ = ""
+
+
+def _init_oracle_thick_mode(oracledb, lib_dir):
+    global _oracle_lib_dir
+    if not isinstance(lib_dir, str) or not lib_dir:
+        raise ValueError(
+            "\n\n[flameo] 'lib_dir' in db_config must be a non-empty path string "
+            "pointing to Oracle Instant Client libraries."
+        )
+    if _oracle_lib_dir is not None:
+        if os.path.normcase(os.path.abspath(_oracle_lib_dir)) == os.path.normcase(os.path.abspath(lib_dir)):
+            return
+        raise ValueError(
+            f"\n\n[flameo] Oracle thick mode was already initialized with lib_dir "
+            f"'{_oracle_lib_dir}'. Restart the process to use a different lib_dir."
+        )
+    is_thin_mode = getattr(oracledb, "is_thin_mode", None)
+    if callable(is_thin_mode) and not is_thin_mode():
+        return
+    try:
+        oracledb.init_oracle_client(lib_dir=lib_dir)
+    except Exception as exc:
+        raise ValueError(
+            f"\n\n[flameo] Could not initialize Oracle thick mode with lib_dir "
+            f"'{lib_dir}'.\n{exc}"
+        ) from exc
+    _oracle_lib_dir = lib_dir
 
 
 @lru_cache(maxsize=2048)
@@ -794,6 +832,42 @@ def _get_log_semaphore() -> "asyncio.Semaphore":
         _log_semaphore = asyncio.Semaphore(_LOG_SEMAPHORE_LIMIT)
     return _log_semaphore
 
+
+# M7: query-parameter fragments whose VALUES must never reach the
+# access log. Case-insensitive substring match against the decoded
+# key, so ``access_token``, ``X-Api-Key``, ``%74oken`` etc. all hit.
+# Over-redaction is intentional: the key name stays visible, only the
+# value becomes ``***``.
+_REDACT_QUERY_FRAGMENTS = (
+    "password", "passwd", "secret", "token", "api_key", "apikey",
+    "access_key", "private_key", "client_secret", "session", "auth",
+    "authorization", "signature", "credential", "code", "jwt", "bearer",
+)
+
+
+def _redact_query(query: str) -> str:
+    """Replace the values of sensitive query parameters with ``***``.
+
+    Keeps parameter order and non-sensitive values byte-identical;
+    malformed pairs (no ``=``) pass through untouched.
+    """
+    if not query:
+        return query
+    out = []
+    for part in query.split("&"):
+        key, sep, _value = part.partition("=")
+        if sep:
+            try:
+                decoded_key = urllib.parse.unquote_plus(key).lower()
+            except Exception:
+                decoded_key = key.lower()
+            if any(fragment in decoded_key for fragment in _REDACT_QUERY_FRAGMENTS):
+                out.append(f"{key}=***")
+                continue
+        out.append(part)
+    return "&".join(out)
+
+
 class CPUExecutor:
     def __init__(self, max_workers=None):
         self.executor = ProcessPoolExecutor(max_workers=max_workers or os.cpu_count())
@@ -1064,6 +1138,126 @@ def _bind_rows(rows, model):
     return bind_to_list(rows, model) if model is not None else rows
 
 
+class _SyncOracleCursor:
+    __slots__ = ("_cursor",)
+
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    async def _call(self, name, *args):
+        return await asyncio.to_thread(getattr(self._cursor, name), *args)
+
+    async def execute(self, sql, params=None):
+        await self._call("execute", sql, params or ())
+
+    async def executemany(self, sql, param_list):
+        await self._call("executemany", sql, param_list)
+
+    async def callproc(self, name, params=None):
+        return await self._call("callproc", name, params)
+
+    async def fetchone(self):
+        return await self._call("fetchone")
+
+    async def fetchmany(self, num_rows=None):
+        if num_rows is None:
+            return await self._call("fetchmany")
+        return await self._call("fetchmany", num_rows)
+
+    async def fetchall(self):
+        return await self._call("fetchall")
+
+    async def close(self):
+        await self._call("close")
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.close()
+        return False
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
+class _SyncOracleConnection:
+    __slots__ = ("_connection",)
+
+    def __init__(self, connection):
+        self._connection = connection
+
+    def cursor(self):
+        return _SyncOracleCursor(self._connection.cursor())
+
+    async def execute(self, sql, params=None):
+        def run():
+            cursor = self._connection.cursor()
+            cursor.execute(sql, params or ())
+            return cursor
+
+        cursor = await asyncio.to_thread(run)
+        return _SyncOracleCursor(cursor)
+
+    async def commit(self):
+        await asyncio.to_thread(self._connection.commit)
+
+    async def rollback(self):
+        await asyncio.to_thread(self._connection.rollback)
+
+    async def ping(self):
+        await asyncio.to_thread(self._connection.ping)
+
+    async def close(self):
+        await asyncio.to_thread(self._connection.close)
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+
+class _SyncOracleAcquire:
+    __slots__ = ("_pool", "_context", "_connection")
+
+    def __init__(self, pool):
+        self._pool = pool
+        self._context = None
+        self._connection = None
+
+    async def __aenter__(self):
+        def acquire():
+            context = self._pool.acquire()
+            return context, context.__enter__()
+
+        self._context, connection = await asyncio.to_thread(acquire)
+        self._connection = _SyncOracleConnection(connection)
+        return self._connection
+
+    async def __aexit__(self, exc_type, exc, tb):
+        try:
+            return await asyncio.to_thread(
+                self._context.__exit__, exc_type, exc, tb
+            )
+        finally:
+            self._context = None
+            self._connection = None
+
+
+class _SyncOraclePool:
+    __slots__ = ("_pool",)
+
+    def __init__(self, pool):
+        self._pool = pool
+
+    def acquire(self):
+        return _SyncOracleAcquire(self._pool)
+
+    async def close(self):
+        await asyncio.to_thread(self._pool.close)
+
+    def __getattr__(self, name):
+        return getattr(self._pool, name)
+
+
 class QueryManager:
     __slots__ = ("_raw_conn", "_closed", "_transaction", "_tx_depth",
                  "_cursor", "_column_cache", "_session", "_bind_cm",
@@ -1316,6 +1510,7 @@ class QueryManager:
                 return None
             return _bind_row(dict(zip(columns, row)), model)
 
+    fetchone = fetchrow
     fetchOne = fetchrow
     findOne = fetchrow
     fetchRow = fetchrow
@@ -1848,6 +2043,30 @@ class Flameo:
                     "[flameo] cache_key must be a non-empty string or bytes"
                 )
         self._cache_key__ = cache_key
+
+        # M6: optional HMAC key for background-task envelopes. When set,
+        # every published envelope carries a ``sig`` and the worker drops
+        # unsigned/tampered queue messages (the broker is a trust
+        # boundary). Validation mirrors cache_key.
+        task_key = kwargs.get("task_key")
+        if task_key is not None:
+            if isinstance(task_key, str):
+                valid_task_key = bool(task_key.strip())
+            elif isinstance(task_key, (bytes, bytearray)):
+                valid_task_key = bool(bytes(task_key))
+            else:
+                valid_task_key = False
+            if not valid_task_key:
+                raise ValueError(
+                    "[flameo] task_key must be a non-empty string or bytes"
+                )
+            task_key = (
+                task_key.encode("utf-8")
+                if isinstance(task_key, str)
+                else bytes(task_key)
+            )
+        self._task_signing_key__ = task_key
+        self._task_signing_warned__ = False
         self._plaintext_cache_warned__ = False
         self._epcache_codec__ = (
             CacheCodec(cache_key) if cache_key is not None else None
@@ -1872,6 +2091,16 @@ class Flameo:
             _normalize_task_modules(kwargs.get("task_modules"))
         )
         self._worker_started__ = False
+        scheduler = kwargs.get("scheduler", False)
+        if not isinstance(scheduler, bool):
+            raise ValueError("[flameo] scheduler must be a boolean")
+        self.scheduler_enabled = scheduler
+        self._schedulers__ = []
+        self._scheduler_ids__ = set()
+        self._scheduler_tasks__ = []
+        self._scheduler_started__ = False
+        self._scheduler_now__ = None
+        self._scheduler_sleep__ = None
         self.debug = kwargs.get("debug", False)
         self.validate_case_sensitive: bool = kwargs.get("validate_case_sensitive", True)
         trust_ip = kwargs.get("trust_ip")
@@ -1888,7 +2117,28 @@ class Flameo:
                     f"[flameo] trust_ip contains an invalid IP address: {address!r}"
                 )
         self.trust_ip = frozenset(validated)
-        
+
+        # M1: allowed values of the Host header. Unset (default) means
+        # the header is ignored entirely -- hostname/url are derived
+        # from the server's own address, so a poisoned Host cannot
+        # poison password-reset links etc. ``"*"`` explicitly opts out.
+        trusted_hosts = kwargs.get("trusted_hosts")
+        if trusted_hosts is None:
+            trusted_hosts = ()
+        if not isinstance(trusted_hosts, (list, tuple, set, frozenset)):
+            raise ValueError(
+                "[flameo] trusted_hosts must be a list of allowed host patterns"
+            )
+        normalized_hosts = []
+        for pattern in trusted_hosts:
+            try:
+                normalized_hosts.append(_normalize_trusted_host(pattern))
+            except ValueError as exc:
+                raise ValueError(
+                    f"[flameo] trusted_hosts contains an invalid host pattern: {pattern!r} ({exc})"
+                ) from None
+        self.trusted_hosts = frozenset(normalized_hosts)
+
         self.title = kwargs.get("title")
         self.description = kwargs.get("description")
         self.max_body_size = kwargs.get("max_body_size", 1024 * 1024 * 10)
@@ -2512,7 +2762,17 @@ class Flameo:
         
         if not self._show_requests:
             return
-        full_path = f"{path}?{query.decode('latin-1')}" if query else path
+        # M7: the path arrives percent-decoded from the ASGI scope, so
+        # %0d%0a / %1b become real CR/LF/ESC bytes. Neutralize them
+        # (visible escapes) before they can forge access-log lines or
+        # drive the terminal, and keep secrets out of the query string.
+        method = _sanitize_log_text(method)
+        path = _sanitize_log_text(path)
+        if query:
+            redacted = _redact_query(query.decode("latin-1"))
+            full_path = f"{path}?{_sanitize_log_text(redacted)}"
+        else:
+            full_path = path
         line = self._format_request_log(method, full_path, status, size, http_version)
         try:
             asyncio.get_running_loop()
@@ -2522,8 +2782,7 @@ class Flameo:
         
         asyncio.create_task(self._log_request_async(line))
 
-    async def _init_mongo_pool(self):
-        cfg = self.db_config
+    async def _create_mongo_pool__(self, cfg):
         mongo_uri = cfg.get("mongo_uri")
         database = cfg.get("db")
         if not isinstance(mongo_uri, str) or not mongo_uri:
@@ -2559,169 +2818,250 @@ class Flameo:
             await client.admin.command("ping")
         except BaseException:
             try:
-                await client.close()
+                close_result = client.close()
+                if inspect.isawaitable(close_result):
+                    await close_result
             except Exception:
                 pass
             raise
-        self.DB_POOL = _MongoPool(client, database)
+        return _MongoPool(client, database)
+
+    async def _init_mongo_pool(self):
+        self.DB_POOL = await self._create_mongo_pool__(self.db_config)
         print("[flameo] Database connected successfully")
+
+    async def _create_db_pool__(self, config, *, announce=False):
+        global _db_type, _python_to_oracle_type, _oracle_cursor_type, version__
+        cfg = dict(config)
+        _db_type = cfg.get("db_type", None)
+        if _db_type is None:
+            raise ValueError(f"\n\n[flameo] You need to set 'db_type' in 'db_config'.\n\nimport DBType from flameo\nThen use DBType.PostgreSQL, DBType.MySQL, DBType.Oracle, DBType.SQLite or DBType.MongoDB according to your preference")
+        if _db_type == DBType.MongoDB:
+            pool = await self._create_mongo_pool__(cfg)
+            if announce:
+                print("[flameo] Database connected successfully")
+            return pool
+
+        cfg.setdefault("min_size", 5)
+        cfg.setdefault("max_size", 20)
+        cfg["user"] = cfg.get("username", "")
+        if _db_type == DBType.PostgreSQL:
+            cfg.pop("db_type", None)
+            cfg.pop("username", None)
+            try:
+                import asyncpg
+                _db_driver = asyncpg
+            except Exception:
+                raise ValueError("\n\n[flameo] You need to install 'asyncpg' to connect PostgreSQL\npip install asyncpg")
+            pool = await _db_driver.create_pool(**cfg)
+            try:
+                async with pool.acquire() as conn:
+                    await conn.execute("SELECT 1")
+            except BaseException:
+                await self._close_db_pool__(pool)
+                raise
+            if announce:
+                print("Database connected successfully")
+            return pool
+
+        if _db_type == DBType.Oracle:
+            try:
+                import oracledb
+                _db_driver = oracledb
+                _oracle_cursor_type = oracledb.CURSOR
+                _python_to_oracle_type = {
+                    int: oracledb.NUMBER,
+                    float: oracledb.NUMBER,
+                    decimal.Decimal: oracledb.NUMBER,
+                    str: oracledb.STRING,
+                    bool: oracledb.NUMBER,
+                    bytes: oracledb.BLOB,
+                    bytearray: oracledb.BLOB,
+                    datetime.date: oracledb.DATETIME,
+                    datetime.datetime: oracledb.DATETIME,
+                    datetime.time: oracledb.STRING,
+                }
+            except Exception:
+                raise ValueError("\n\n[flameo] You need to install 'oracledb' to connect Oracle\npip install oracledb")
+            lib_dir = cfg.get("lib_dir")
+            if lib_dir:
+                _init_oracle_thick_mode(_db_driver, lib_dir)
+            pool_kwargs = dict(
+                user = cfg.get("username", ""),
+                password = cfg.get("password", ""),
+                dsn = _db_driver.makedsn(cfg.get("host", ""), cfg.get("port", 1521), service_name=cfg.get("database", "")),
+                min = cfg.get("min_size", 5),
+                max = cfg.get("max_size", 20),
+                increment = 3,
+                stmtcachesize = 30,
+            )
+            if lib_dir:
+                pool = await asyncio.to_thread(_db_driver.create_pool, **pool_kwargs)
+                pool = _SyncOraclePool(pool)
+            else:
+                pool = _db_driver.create_pool_async(**pool_kwargs)
+                if inspect.isawaitable(pool):
+                    await pool
+            try:
+                async with pool.acquire() as conn:
+                    await conn.execute("SELECT 1 FROM DUAL")
+            except BaseException:
+                await self._close_db_pool__(pool)
+                raise
+            if announce:
+                print("Database connected successfully")
+            return pool
+
+        if _db_type == DBType.MySQL:
+            try:
+                import asyncmy
+                _db_driver = asyncmy
+            except Exception:
+                raise ValueError("\n\n[flameo] You need to install 'asyncmy' and 'cryptography' to connect MySQL\npip install asyncmy cryptography")
+            mysql_kwargs = dict(
+                host = cfg.get("host", ""),
+                port = cfg.get("port", 3306),
+                user = cfg.get("user", ""),
+                password = cfg.get("password", ""),
+                db = cfg.get("database", ""),
+                minsize = cfg.get("min_size", 5),
+                maxsize = cfg.get("max_size", 20),
+            )
+            for key in ("ssl", "server_public_key", "allow_public_key_retrieval"):
+                if key in cfg:
+                    mysql_kwargs[key] = cfg[key]
+            pool = await _db_driver.create_pool(**mysql_kwargs)
+            try:
+                async with pool.acquire() as conn:
+                    await conn.query("SELECT 1")
+                async with pool.acquire() as conn:
+                    async with conn.cursor() as _vcur:
+                        await _vcur.execute("SELECT VERSION()")
+                        _vrow = await _vcur.fetchone()
+                        version__ = (_vrow[0] if _vrow else "") or ""
+            except BaseException:
+                await self._close_db_pool__(pool)
+                raise
+            if announce:
+                print("[flameo] Database connected successfully")
+            return pool
+
+        if _db_type == DBType.SQLite:
+            file_path = cfg.get("file_path")
+            if not file_path:
+                raise ValueError("\n\n[flameo] You need to set 'file_path' in 'db_config' for DBType.SQLite.\n\ne.g.\ndb_config = {\n    'db_type': DBType.SQLite,\n    'file_path': 'app.db',\n}")
+            try:
+                import aiosqlite
+                _db_driver = aiosqlite
+            except Exception:
+                raise ValueError("\n\n[flameo] You need to install 'aiosqlite' to connect SQLite\npip install aiosqlite")
+            pool = _SQLitePool(file_path)
+            try:
+                async with pool.acquire() as conn:
+                    await conn.execute("SELECT 1")
+            except BaseException:
+                await self._close_db_pool__(pool)
+                raise
+            if announce:
+                print("[flameo] Database connected successfully")
+            return pool
+
+        return None
 
     async def init_db_pool(self):
         if self.db_config and self.DB_POOL is None:
             try:
-                global _db_type
-                _db_type = self.db_config.get("db_type", None)
-                if _db_type is None:
-                    raise ValueError(f"\n\n[flameo] You need to set 'db_type' in 'db_config'.\n\nimport DBType from flameo\nThen use DBType.PostgreSQL, DBType.MySQL, DBType.Oracle, DBType.SQLite or DBType.MongoDB according to your preference")
-                if _db_type == DBType.MongoDB:
-                    await self._init_mongo_pool()
-                    return
-                self.db_config.setdefault("min_size", 5)
-                self.db_config.setdefault("max_size", 20)
-                self.db_config["user"] = self.db_config.get("username", "")
-                if _db_type==DBType.PostgreSQL:
-                    self.db_config.pop("db_type", None)
-                    self.db_config.pop("username", None)
-                    try:
-                        import asyncpg
-                        _db_driver = asyncpg
-                    except:
-                        raise ValueError("\n\nYou need to install 'asyncpg' to connect PostgreSQL\npip install asyncpg")
-                    self.DB_POOL = await _db_driver.create_pool(
-                        **self.db_config
-                    )
-                    async with self.DB_POOL.acquire() as conn:
-                        await conn.execute("SELECT 1")
-                    print("Database connected successfully")
-                elif _db_type==DBType.Oracle:
-                    try:
-                        import oracledb
-                        _db_driver = oracledb
-                        global _python_to_oracle_type, _oracle_cursor_type
-                        _oracle_cursor_type = oracledb.CURSOR
-                        _python_to_oracle_type = {
-                            int: oracledb.NUMBER,
-                            float: oracledb.NUMBER,
-                            decimal.Decimal: oracledb.NUMBER,
-                            str: oracledb.STRING,
-                            bool: oracledb.NUMBER,
-                            bytes: oracledb.BLOB,
-                            bytearray: oracledb.BLOB,
-                            datetime.date: oracledb.DATETIME,
-                            datetime.datetime: oracledb.DATETIME,
-                            datetime.time: oracledb.STRING,
-                        }
-                    except:
-                        raise ValueError("\n\n[flameo] You need to install 'oracledb' to connect Oracle\npip install oracledb")
-                    self.DB_POOL = _db_driver.create_pool_async(
-                        user = self.db_config.get("username", ""),
-                        password = self.db_config.get("password", ""),
-                        dsn = _db_driver.makedsn(self.db_config.get("host", ""), self.db_config.get("port", 1521), service_name=self.db_config.get("database", "")),
-                        min=self.db_config.get("min_size", 5),
-                        max=self.db_config.get("max_size", 20),
-                        increment=3,
-                        stmtcachesize=30,
-                    )
-                    async with self.DB_POOL.acquire() as conn:
-                        await conn.execute("SELECT 1 FROM DUAL")
-                    print("Database connected successfully")
-                elif _db_type==DBType.MySQL:
-                    try:
-                        import asyncmy
-                        _db_driver = asyncmy
-                    except:
-                        raise ValueError("\n\n[flameo] You need to install 'asyncmy' and 'cryptography' to connect MySQL\npip install asyncmy cryptography")
-                    self.DB_POOL = await _db_driver.create_pool(
-                        host = self.db_config.get("host", ""),
-                        port = self.db_config.get("port", 3306),
-                        user = self.db_config.get("user", ""),
-                        password = self.db_config.get("password", ""),
-                        db = self.db_config.get("database", ""),
-                        minsize = self.db_config.get("min_size", 5),
-                        maxsize = self.db_config.get("max_size", 20),
-                    )
-                    async with self.DB_POOL.acquire() as conn:
-                        await conn.query("SELECT 1")
-                    async with self.DB_POOL.acquire() as conn:
-                        async with conn.cursor() as _vcur:
-                            await _vcur.execute("SELECT VERSION()")
-                            _vrow = await _vcur.fetchone()
-                            global version__
-                            version__ = (_vrow[0] if _vrow else "") or ""
-                    print("[flameo] Database connected successfully")
-                elif _db_type==DBType.SQLite:
-                    file_path = self.db_config.get("file_path")
-                    if not file_path:
-                        raise ValueError("\n\n[flameo] You need to set 'file_path' in 'db_config' for DBType.SQLite.\n\ne.g.\ndb_config = {\n    'db_type': DBType.SQLite,\n    'file_path': 'app.db',\n}")
-                    try:
-                        import aiosqlite
-                        _db_driver = aiosqlite
-                    except:
-                        raise ValueError("\n\n[flameo] You need to install 'aiosqlite' to connect SQLite\npip install aiosqlite")
-                    self.db_config.pop("db_type", None)
-                    self.db_config.pop("file_path", None)
-                    self.DB_POOL = _SQLitePool(file_path)
-                    async with self.DB_POOL.acquire() as conn:
-                        await conn.execute("SELECT 1")
-                    print("[flameo] Database connected successfully")
+                pool = await self._create_db_pool__(self.db_config, announce=True)
+                if pool is not None:
+                    self.DB_POOL = pool
             except Exception as e:
                 print(f"[flameo] Database connection failed: {e}")
                 raise
 
+    async def _close_db_pool__(self, pool):
+        if pool is None:
+            return
+        close_result = pool.close()
+        if inspect.isawaitable(close_result):
+            await close_result
+        else:
+            # asyncmy's Pool.close() only marks the pool as closing and
+            # returns None; the actual drain happens in wait_closed().
+            wait_closed = getattr(pool, "wait_closed", None)
+            if wait_closed is not None:
+                wait_result = wait_closed()
+                if inspect.isawaitable(wait_result):
+                    await wait_result
+
     async def shutdown_db_pool(self):
-        if self.DB_POOL:
-            close_result = self.DB_POOL.close()
-            if inspect.isawaitable(close_result):
-                await close_result
-            else:
-                # asyncmy's Pool.close() only marks the pool as closing and
-                # returns None; the actual drain happens in wait_closed().
-                wait_closed = getattr(self.DB_POOL, "wait_closed", None)
-                if wait_closed is not None:
-                    await wait_closed()
-            self.DB_POOL = None
+        pool = self.DB_POOL
+        self.DB_POOL = None
+        await self._close_db_pool__(pool)
+
+    async def _create_cache_client__(self, config, *, announce=False):
+        try:
+            import redis.asyncio as redis_asyncio
+        except ImportError:
+            raise ValueError(
+                "\n\n[flameo] You need to install 'redis' to use cache\n"
+                "pip install 'redis[hiredis]'\n\n"
+            )
+        cfg = {**_CACHE_DEFAULTS, **config}
+        cache_url = cfg.pop("cache_url")
+        cfg.pop("cache_type", None)
+        max_connections = cfg.pop("max_connections")
+        pool = None
+        client = None
+        try:
+            pool = redis_asyncio.BlockingConnectionPool.from_url(
+                cache_url, max_connections=max_connections, **cfg,
+            )
+            client = redis_asyncio.Redis(connection_pool=pool)
+            bind_redis_json_helpers(client)
+            await client.ping()
+        except BaseException as e:
+            try:
+                await self._close_cache_resources__(client, pool)
+            except Exception:
+                pass
+            if announce and isinstance(e, Exception):
+                print(f"[flameo] Cache connection failed: {e}")
+            raise
+        if announce:
+            print("[flameo] Cache connected successfully")
+        return client, pool
 
     async def init_cache_pool(self):
         if self.cache_config and self.CACHE is None:
-            try:
-                import redis.asyncio as redis_asyncio
-            except ImportError:
-                raise ValueError(
-                    "\n\n[flameo] You need to install 'redis' to use cache\n"
-                    "pip install 'redis[hiredis]'\n\n"
-                )
-            cfg = {**_CACHE_DEFAULTS, **self.cache_config}
-            cache_url = cfg.pop("cache_url")
-            cfg.pop("cache_type", None)
-            max_connections = cfg.pop("max_connections")
-            try:
-                pool = redis_asyncio.BlockingConnectionPool.from_url(
-                    cache_url, max_connections=max_connections, **cfg,
-                )
-                client = redis_asyncio.Redis(connection_pool=pool)
-                bind_redis_json_helpers(client)
-                await client.ping()
-            except Exception as e:
-                print(f"[flameo] Cache connection failed: {e}")
-                raise
+            client, pool = await self._create_cache_client__(
+                self.cache_config, announce=True,
+            )
             self.CACHE_POOL = pool
             self.CACHE = client
-            print("[flameo] Cache connected successfully")
+
+    async def _close_cache_resources__(self, client, pool):
+        try:
+            if client is not None:
+                close_method = getattr(client, "aclose", None)
+                if close_method is None:
+                    close_method = getattr(client, "close", None)
+                if close_method is not None:
+                    close_result = close_method()
+                    if inspect.isawaitable(close_result):
+                        await close_result
+        finally:
+            if pool is not None:
+                disconnect = getattr(pool, "disconnect", None)
+                if disconnect is not None:
+                    disconnect_result = disconnect()
+                    if inspect.isawaitable(disconnect_result):
+                        await disconnect_result
 
     async def shutdown_cache_pool(self):
         client, pool = self.CACHE, self.CACHE_POOL
         self.CACHE = None
         self.CACHE_POOL = None
-        if client is None:
-            return
-        try:
-            try:
-                await client.aclose()
-            except AttributeError:
-                await client.close()
-        finally:
-            if pool is not None:
-                await pool.disconnect()
+        await self._close_cache_resources__(client, pool)
 
     def startup(self, fn=None):       
         if fn is None:
@@ -2740,6 +3080,30 @@ class Flameo:
             return _decorator
         self._shutdown_handlers.append(fn)
         return fn
+
+    def scheduler(self, *, startup=None, every=None, at_times=None,
+                  days_of_week=None, days_of_month=None):
+        options = validate_scheduler_options(
+            startup=startup,
+            every=every,
+            at_times=at_times,
+            days_of_week=days_of_week,
+            days_of_month=days_of_month,
+        )
+
+        def _decorator(func):
+            spec = build_scheduler_spec(func, options)
+            self._add_scheduler__(spec)
+            return func
+
+        return _decorator
+
+    def _add_scheduler__(self, spec):
+        marker = id(spec)
+        if marker in self._scheduler_ids__:
+            return
+        self._scheduler_ids__.add(marker)
+        self._schedulers__.append(spec)
 
     async def _run_startup_hooks(self) -> None:
      
@@ -2868,6 +3232,9 @@ class Flameo:
                 f"the same prefix would silently overwrite its routes."
             )
         self._mounted_routers.add(mount_key)
+
+        for spec in getattr(router, "_schedulers__", ()):
+            self._add_scheduler__(spec)
 
         def _prefix_paths(route_path: str) -> list[str]:
             if route_path in ("", "/"):
@@ -3158,13 +3525,19 @@ class Flameo:
         if self._cache_key__ is not None or self._plaintext_cache_warned__:
             return
         self._plaintext_cache_warned__ = True
-        warnings.warn(
-            f"[flameo] @{kind}.cache() was used without Flameo(cache_key=...); "
-            "cached responses are stored unencrypted. Pass cache_key=... to "
-            "encrypt them.",
-            UserWarning,
-            stacklevel=stacklevel,
-        )
+        if self.cache_config is not None:
+            message = (
+                "[flameo] We recommend you to use cache_key for encrypting "
+                "cache entries. Use strong password authentication "
+                "in Redis if you don't already"
+            )
+        else:
+            message = (
+                f"[flameo] @{kind}.cache() was used without Flameo(cache_key=...); "
+                "cached responses are stored unencrypted. Pass cache_key=... to "
+                "encrypt them."
+            )
+        warnings.warn(message, UserWarning, stacklevel=stacklevel)
 
     def cache(self, ttl=None, headers=None):
         """Cache an endpoint response for ``ttl`` seconds.
@@ -3182,6 +3555,10 @@ class Flameo:
         key, so requests with different header values do not share a
         cached response. Header names are case-insensitive; missing and
         empty values are distinct.
+
+        Each stored entry gets a random 0-1000 millisecond expiry offset
+        added to ``ttl`` so entries written together do not expire at the
+        same moment.
 
         Set ``Flameo(cache_key=...)`` to encrypt cached responses and
         header-value digests. Without it entries are stored unencrypted
@@ -3385,6 +3762,14 @@ class Flameo:
             "kwargs": dict(kwargs),
             "created_at": time.time(),
         }
+        if self._task_signing_key__ is not None:
+            # M6: sign the envelope so the worker can drop forged queue
+            # messages (verify_envelope). Covers every publish path —
+            # finish()/after(), the scheduler and res.finish() all go
+            # through here.
+            envelope["sig"] = sign_envelope(
+                envelope, self._task_signing_key__,
+            )
         body = serialize_envelope(envelope)
         self._task_registry__[path] = fn
         self._task_meta_cache__[path] = meta
@@ -3484,11 +3869,29 @@ class Flameo:
             dict.fromkeys((DEFAULT_TASK_EVENT, *self.subscribe_to))
         )
         try:
+            # M6: hand the broker a verifier so unsigned/tampered queue
+            # messages are dropped before the handler runs. Without
+            # task_key=... stay backward compatible but warn once — the
+            # broker is an implicit trust boundary until keys are set.
+            signing_key = self._task_signing_key__
+            verify = None
+            if signing_key is not None:
+                verify = lambda payload: verify_envelope(payload, signing_key)  # noqa: E731
+            elif not self._task_signing_warned__:
+                self._task_signing_warned__ = True
+                warnings.warn(
+                    "[flameo] Background tasks are published unsigned; pass "
+                    "Flameo(task_key=...) so workers drop forged queue "
+                    "messages.",
+                    UserWarning,
+                    stacklevel=2,
+                )
             await broker.start_consumers(
                 events,
                 self._handle_task__,
                 self.worker_count,
                 self.task_timeout,
+                verify=verify,
             )
         except Exception as exc:
             logger.error(
@@ -3506,6 +3909,107 @@ class Flameo:
         if broker is not None:
             await broker.stop_consumers()
         self._worker_started__ = False
+
+    async def start_schedulers(self):
+        if not self.scheduler_enabled or self._scheduler_started__:
+            return
+        self._scheduler_started__ = True
+        for spec in list(self._schedulers__):
+            task = asyncio.create_task(self._run_scheduler_task__(spec))
+            self._scheduler_tasks__.append(task)
+
+    async def stop_schedulers(self):
+        tasks = self._scheduler_tasks__
+        self._scheduler_tasks__ = []
+        self._scheduler_started__ = False
+        if not tasks:
+            return
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _run_scheduler_task__(self, spec):
+        try:
+            await run_scheduler(
+                spec,
+                lambda: self._invoke_scheduler__(spec),
+                now=self._scheduler_now__,
+                sleep=self._scheduler_sleep__,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log_scheduler_failure(spec, exc)
+
+    async def _invoke_scheduler__(self, spec):
+        try:
+            await self._execute_scheduler__(spec)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log_scheduler_failure(spec, exc)
+
+    async def _execute_scheduler__(self, spec):
+        ctx = _TaskContext()
+        injected = {}
+        db_pool = None
+        cache_client = None
+        cache_pool = None
+        raised = None
+        try:
+            if "db" in spec.injection:
+                if not self.db_config:
+                    raise RuntimeError(
+                        "[flameo] scheduler requires 'db' but db_config "
+                        "is not configured"
+                    )
+                db_pool = await self._create_db_pool__(
+                    self.db_config, announce=False,
+                )
+                if db_pool is None:
+                    raise RuntimeError(
+                        "[flameo] scheduler requires 'db' but no database "
+                        "pool could be created"
+                    )
+                db = await _acquire_request_qm(ctx, db_pool)
+                if db is None:
+                    raise RuntimeError(
+                        "[flameo] scheduler requires 'db' but no database "
+                        "connection is available"
+                    )
+                injected["db"] = db
+            if "cache" in spec.injection:
+                if self.cache_config:
+                    cache_client, cache_pool = await self._create_cache_client__(
+                        self.cache_config, announce=False,
+                    )
+                else:
+                    cache_client = MemoryCacheStore()
+                injected["cache"] = cache_client
+            if "app" in spec.injection:
+                injected["app"] = self
+            if "state" in spec.injection:
+                injected["state"] = self.state
+            await spec.fn(**injected)
+        except BaseException as exc:
+            raised = exc
+            raise
+        finally:
+            cleanup_errors = []
+            try:
+                await _release_request_qm(ctx, raised)
+            except Exception as exc:
+                cleanup_errors.append(exc)
+            try:
+                await self._close_cache_resources__(cache_client, cache_pool)
+            except Exception as exc:
+                cleanup_errors.append(exc)
+            try:
+                await self._close_db_pool__(db_pool)
+            except Exception as exc:
+                cleanup_errors.append(exc)
+            if raised is None and cleanup_errors:
+                raise cleanup_errors[0]
 
     async def _shutdown_task_broker__(self):
         broker = self._task_broker__
@@ -3542,13 +4046,19 @@ class Flameo:
             await send({"type": "http.response.body", "body": b"Server shutting down"})
             return
 
-        req = Request(scope, receive, _max_body_size, self.trust_ip)
+        req = Request(scope, receive, _max_body_size, self.trust_ip,
+                      self.trusted_hosts)
         req._app = self
         res = Response(send, app=self, req=req)
 
         try:
             try:
-                await self._handle_asgi_hot(req, res)
+                # M1: reject a present-but-disallowed Host header before
+                # routing or any handler can read it (400, Django-style).
+                if req._host_rejected():
+                    await res.send("Invalid Host header", status=400)
+                else:
+                    await self._handle_asgi_hot(req, res)
             finally:
                 req._res = None
         except PayloadTooLargeError as e:
@@ -3565,6 +4075,10 @@ class Flameo:
                     })
                 except Exception:
                     pass
+            return
+        except ClientDisconnectError:
+            # The peer went away while we were reading the body. There is
+            # nobody left to answer, so abort without writing a response.
             return
         except Exception as e:
             if self.debug:
@@ -3646,6 +4160,7 @@ class Flameo:
             or self._temp_sweeper is not None
             or self.worker
             or self._worker_config__.get("driver") == "rabbitmq"
+            or self.scheduler_enabled
         ):
             self._rsgi_init_task__ = loop.create_task(self._rsgi_startup_async__())
 
@@ -3654,6 +4169,7 @@ class Flameo:
         await self._start_task_broker__()
         await self._run_startup_hooks()
         await self.start_workers()
+        await self.start_schedulers()
 
     async def _init_db_pool_async__(self):
         
@@ -3666,6 +4182,7 @@ class Flameo:
             
             await self._run_startup_hooks()
             await self.start_workers()
+            await self.start_schedulers()
         except BaseException:
             # Leave the task in its failed state so ``__rsgi__`` re-raises.
             raise
@@ -3678,7 +4195,8 @@ class Flameo:
             finally:
                 self._rsgi_init_task__ = None
         
-        req = Request(scope, receive, _max_body_size, self.trust_ip)
+        req = Request(scope, receive, _max_body_size, self.trust_ip,
+                      self.trusted_hosts)
         req._app = self
         
         res = RSGIResponse(req=req, proto=receive, app=self)
@@ -3686,11 +4204,17 @@ class Flameo:
 
         try:
             try:
-                await self._handle_asgi_hot(req, res)
+                # M1: same Host-header gate as the ASGI entry point.
+                if req._host_rejected():
+                    await res.send("Invalid Host header", status=400)
+                else:
+                    await self._handle_asgi_hot(req, res)
             finally:
                 req._res = None
         except PayloadTooLargeError as e:
             await res.send(str(e), status=e.status)
+        except ClientDisconnectError:
+            return None
         except Exception as e:
             if self.debug:
                 import traceback, sys
@@ -3708,6 +4232,7 @@ class Flameo:
 
         if self._shutting_down:
             await self.stop_workers()
+            await self.stop_schedulers()
             if self._active_requests:
                 await asyncio.gather(*self._active_requests, return_exceptions=True)
             # Run user shutdown hooks before tearing the pool down, the
@@ -3720,8 +4245,12 @@ class Flameo:
 
         
         if getattr(res, "_streamed", False):
+            # Streamed responses (large sendFile/download/static files,
+            # SSE) keep ``_body`` empty — log the bytes actually written
+            # to the transport instead of ``len(_body)`` (always 0).
             self._maybe_log_request(req.method, req.path, req._query_raw,
-                                    res._status, len(res._body))
+                                    res._status,
+                                    res._streamed_size or len(res._body))
             return None
 
         # ``res._hdr`` is already native str pairs — granian's RSGI
@@ -3896,6 +4425,7 @@ class Flameo:
                     await self._start_task_broker__()
                     await self._run_startup_hooks()
                     await self.start_workers()
+                    await self.start_schedulers()
                 except BaseException as exc:
                     await send({
                         "type": "lifespan.startup.failed",
@@ -3907,6 +4437,7 @@ class Flameo:
                 try:
                     self._shutting_down = True
                     await self.stop_workers()
+                    await self.stop_schedulers()
                     if self._active_requests:
                         await asyncio.gather(
                             *self._active_requests, return_exceptions=True,
@@ -4002,11 +4533,29 @@ class Router:
         self._has_endpoint_cache__ = False
         self._task_module__ = _calling_module_name()
         self._task_handler_modules__ = set()
+        self._schedulers__ = []
 
     def _record_task_handler_module__(self, handler):
         module = getattr(handler, "__module__", None)
         if module:
             self._task_handler_modules__.add(module)
+
+    def scheduler(self, *, startup=None, every=None, at_times=None,
+                  days_of_week=None, days_of_month=None):
+        options = validate_scheduler_options(
+            startup=startup,
+            every=every,
+            at_times=at_times,
+            days_of_week=days_of_week,
+            days_of_month=days_of_month,
+        )
+
+        def _decorator(func):
+            spec = build_scheduler_spec(func, options)
+            self._schedulers__.append(spec)
+            return func
+
+        return _decorator
 
     def cache(self, ttl=None, headers=None):
         """Cache a router endpoint response for ``ttl`` seconds.
@@ -4220,6 +4769,7 @@ class Router:
 class DBType(Enum):
     PostgreSQL = 1
     MySQL = 2
+    MariaDB = 2
     Oracle = 3
     SQLite = 4
     MongoDB = 5
@@ -4358,32 +4908,71 @@ class File:
                 "pip install aiofiles"
             )
 
+        # M3: honor replace=False on BOTH branches. Previously only the
+        # in-memory branch checked, so a spilled (large) upload reached
+        # os.replace() unconditionally and silently overwrote the
+        # destination -- whose name defaults to the client-supplied
+        # filename -- despite the documented replace=False contract.
+        replace = bool(kwargs.get("replace", False))
+        if not replace and file_path.exists():
+            raise ValueError(f"File {file_path} already exists")
+
         if self.temp_path is not None:
+            reserved = False
+            if not replace:
+                # Close the exists -> move race: claim the destination
+                # exclusively first so a concurrent writer can never slip
+                # a file in between the check above and os.replace().
+                try:
+                    fd = os.open(
+                        file_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666,
+                    )
+                except FileExistsError:
+                    raise ValueError(
+                        f"File {file_path} already exists"
+                    ) from None
+                os.close(fd)
+                reserved = True
             try:
-                os.replace(self.temp_path, file_path)
-            except OSError as exc:
-                if getattr(exc, "errno", None) != 18:  # not EXDEV
-                    raise
-                
-                await _chunked_copy(self.temp_path, file_path, chunk_size)
-            
+                try:
+                    os.replace(self.temp_path, file_path)
+                except OSError as exc:
+                    if getattr(exc, "errno", None) != 18:  # not EXDEV
+                        raise
+
+                    await _chunked_copy(self.temp_path, file_path, chunk_size)
+            except BaseException:
+                if reserved:
+                    # The reservation was ours; do not leave an empty
+                    # placeholder behind when the move fails.
+                    try:
+                        file_path.unlink()
+                    except OSError:
+                        pass
+                raise
+
             self._drop_temp()
             self.temp_path = None
             self._unregister()
             return file_path
 
-        if not kwargs.get("replace", False) and file_path.exists():
-            raise ValueError(f"File {file_path} already exists")
-        async with aiofiles.open(file_path, "wb") as f:
-            if self.content is None:
-                self._unregister()
-                return file_path
-            offset = 0
-            data = self.content
-            total = len(data)
-            while offset < total:
-                await f.write(data[offset : offset + chunk_size])
-                offset += chunk_size
+        try:
+            # Exclusive create when replace=False: a file another writer
+            # creates after the exists-check above is caught here instead
+            # of being truncated. (The FileExistsError surfaces from the
+            # __aenter__ of the context manager.)
+            async with aiofiles.open(file_path, "wb" if replace else "xb") as f:
+                if self.content is None:
+                    self._unregister()
+                    return file_path
+                offset = 0
+                data = self.content
+                total = len(data)
+                while offset < total:
+                    await f.write(data[offset : offset + chunk_size])
+                    offset += chunk_size
+        except FileExistsError:
+            raise ValueError(f"File {file_path} already exists") from None
         self._unregister()
         return file_path
 

@@ -101,12 +101,14 @@ async def test_two_rabbitmq_worker_apps_do_not_duplicate_tasks(
         worker_count=2,
         subscribe_to=["rmq_event"],
         worker_config=worker_config,
+        task_modules=[tasks_module.__name__],
     )
     second = app_factory(
         worker=True,
         worker_count=2,
         subscribe_to=["rmq_event"],
         worker_config=worker_config,
+        task_modules=[tasks_module.__name__],
     )
     publisher = app_factory(worker_config=worker_config)
     await first.start_workers()
@@ -160,6 +162,7 @@ async def test_rabbitmq_retry_queue_runs_task_again(
         worker_count=1,
         subscribe_to=["rmq_event"],
         worker_config=worker_config,
+        task_modules=[tasks_module.__name__],
     )
     publisher = app_factory(worker_config=worker_config)
     await app.start_workers()

@@ -223,6 +223,7 @@ async def test_query_manager_mysql(monkeypatch):
     raw = AsyncRawConnection(rows=[(1,), (2,), (3,)])
     raw.cursor_obj.description = [("id",)]
     qm = QueryManager(raw)
+    assert QueryManager.fetchone is QueryManager.fetchrow
     assert await qm.fetchrow("SELECT") == {"id": 1}
     assert await qm.fetch("SELECT", batch_size=2) == [{"id": 2}, {"id": 3}]
     assert await qm.execute("UPDATE") == 1
@@ -236,6 +237,31 @@ async def test_query_manager_mysql(monkeypatch):
     assert raw.commits >= 4
     raw.cursor_obj.rows = []
     assert await qm.fetchrow("empty") is None
+
+
+def test_mariadb_enum_is_mysql_alias():
+    assert DBType.MariaDB is DBType.MySQL
+    assert DBType.MariaDB.value == 2
+    assert DBType.__members__["MariaDB"] is DBType.MySQL
+
+
+@pytest.mark.asyncio
+async def test_query_manager_mariadb(monkeypatch):
+    import flameo.flameo as framework
+
+    monkeypatch.setattr(framework, "_db_type", DBType.MariaDB)
+    raw = AsyncRawConnection(rows=[(1,), (2,)])
+    raw.cursor_obj.description = [("id",)]
+    qm = QueryManager(raw)
+    assert await qm.fetchrow("SELECT") == {"id": 1}
+    assert await qm.fetch("SELECT") == [{"id": 2}]
+    assert await qm.execute("UPDATE") == 1
+    assert await qm.executemany("UPDATE", [(1,), (2,)]) == 2
+    with pytest.raises(ValueError, match="returning"):
+        await qm.execute_returning("INSERT")
+    raw.cursor_obj.rows = [(9,)]
+    assert await qm.execute_returning("INSERT", returning="id") == {"id": 9}
+    assert raw.commits >= 3
 
 
 @pytest.mark.asyncio
@@ -913,6 +939,10 @@ async def test_init_db_pool_fake_postgres_mysql_oracle(app_factory, monkeypatch,
     await mysql.init_db_pool()
     await mysql.shutdown_db_pool()
     assert "Database connected successfully" in capsys.readouterr().out
+    mariadb = app_factory(db_config={"db_type": DBType.MariaDB})
+    await mariadb.init_db_pool()
+    assert mariadb.DB_POOL is not None
+    await mariadb.shutdown_db_pool()
 
     class OracleConn:
         async def execute(self, sql):
@@ -927,6 +957,218 @@ async def test_init_db_pool_fake_postgres_mysql_oracle(app_factory, monkeypatch,
     oracle = app_factory(db_config={"db_type": DBType.Oracle})
     await oracle.init_db_pool()
     assert oracle.DB_POOL is not None
+
+
+@pytest.mark.asyncio
+async def test_init_db_pool_mysql_forwards_tls_and_key_options(app_factory, monkeypatch):
+    captured = {}
+
+    class MyCursor(AsyncCursor):
+        async def fetchone(self):
+            return ("8.4",)
+
+    class MyConn:
+        async def query(self, sql):
+            return None
+
+        def cursor(self):
+            return MyCursor()
+
+    async def create_mysql_pool(**kwargs):
+        captured.update(kwargs)
+        return InitPool(MyConn())
+
+    monkeypatch.setitem(sys.modules, "asyncmy", SimpleNamespace(create_pool=create_mysql_pool))
+    ssl_ctx = object()
+    app = app_factory(db_config={
+        "db_type": DBType.MySQL,
+        "ssl": ssl_ctx,
+        "server_public_key": "pubkey",
+        "allow_public_key_retrieval": True,
+    })
+    await app.init_db_pool()
+    await app.shutdown_db_pool()
+    assert captured["ssl"] is ssl_ctx
+    assert captured["server_public_key"] == "pubkey"
+    assert captured["allow_public_key_retrieval"] is True
+
+
+class SyncOracleContext:
+    def __init__(self, connection):
+        self.connection = connection
+
+    def __enter__(self):
+        return self.connection
+
+    def __exit__(self, *exc):
+        return False
+
+
+class SyncOraclePool:
+    def __init__(self, connection):
+        self.connection = connection
+        self.closed = False
+
+    def acquire(self):
+        return SyncOracleContext(self.connection)
+
+    def close(self):
+        self.closed = True
+
+
+class SyncOracleConn:
+    def __init__(self):
+        self.executed = []
+        self.commits = 0
+        self.rollbacks = 0
+        self.closed = False
+
+    def cursor(self):
+        return SyncOracleCursor(self)
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+    def close(self):
+        self.closed = True
+
+
+class SyncOracleCursor:
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, sql, params=None):
+        self.connection.executed.append(sql)
+
+
+def _fake_oracle_module(conn, **overrides):
+    async def create_pool_async(**kwargs):
+        return InitPool(conn)
+
+    module = SimpleNamespace(
+        CURSOR="CURSOR", NUMBER="NUMBER", STRING="STRING", BLOB="BLOB", DATETIME="DATETIME",
+        makedsn=lambda host, port, service_name: f"{host}:{port}/{service_name}",
+        create_pool_async=create_pool_async,
+    )
+    module.__dict__.update(overrides)
+    return module
+
+
+def _fake_thick_oracle_module(conn, **overrides):
+    module = _fake_oracle_module(
+        conn,
+        create_pool=lambda **kwargs: SyncOraclePool(conn),
+        **overrides,
+    )
+    return module
+
+
+@pytest.mark.asyncio
+async def test_oracle_lib_dir_initializes_thick_mode_once(app_factory, monkeypatch):
+    import flameo.flameo as framework
+
+    monkeypatch.setattr(framework, "_oracle_lib_dir", None)
+    calls = []
+    connection = SyncOracleConn()
+
+    module = _fake_thick_oracle_module(
+        connection,
+        init_oracle_client=lambda **kwargs: calls.append(kwargs),
+        is_thin_mode=lambda: not calls,
+    )
+    monkeypatch.setitem(sys.modules, "oracledb", module)
+
+    first = app_factory(db_config={"db_type": DBType.Oracle, "lib_dir": "C:/oracle/instantclient_19_33"})
+    second = app_factory(db_config={"db_type": DBType.Oracle, "lib_dir": "C:/oracle/instantclient_19_33"})
+    await first.init_db_pool()
+    await second.init_db_pool()
+    assert calls == [{"lib_dir": "C:/oracle/instantclient_19_33"}]
+    assert first.DB_POOL is not None
+    assert second.DB_POOL is not None
+    await first.shutdown_db_pool()
+    await second.shutdown_db_pool()
+    assert connection.executed == ["SELECT 1 FROM DUAL"] * 2
+
+
+@pytest.mark.asyncio
+async def test_oracle_lib_dir_rejects_conflicting_location(app_factory, monkeypatch):
+    import flameo.flameo as framework
+
+    monkeypatch.setattr(framework, "_oracle_lib_dir", None)
+    calls = []
+    connection = SyncOracleConn()
+
+    module = _fake_thick_oracle_module(
+        connection,
+        init_oracle_client=lambda **kwargs: calls.append(kwargs),
+        is_thin_mode=lambda: not calls,
+    )
+    monkeypatch.setitem(sys.modules, "oracledb", module)
+
+    first = app_factory(db_config={"db_type": DBType.Oracle, "lib_dir": "C:/oracle/instantclient_19_33"})
+    await first.init_db_pool()
+    second = app_factory(db_config={"db_type": DBType.Oracle, "lib_dir": "C:/oracle/instantclient_23_26"})
+    with pytest.raises(ValueError, match="different lib_dir"):
+        await second.init_db_pool()
+    assert calls == [{"lib_dir": "C:/oracle/instantclient_19_33"}]
+    await first.shutdown_db_pool()
+
+
+@pytest.mark.asyncio
+async def test_oracle_lib_dir_rejects_invalid_value(app_factory, monkeypatch):
+    import flameo.flameo as framework
+
+    monkeypatch.setattr(framework, "_oracle_lib_dir", None)
+    connection = SyncOracleConn()
+    module = _fake_thick_oracle_module(connection)
+    monkeypatch.setitem(sys.modules, "oracledb", module)
+    app = app_factory(db_config={"db_type": DBType.Oracle, "lib_dir": 123})
+    with pytest.raises(ValueError, match="non-empty path string"):
+        await app.init_db_pool()
+
+
+@pytest.mark.asyncio
+async def test_oracle_lib_dir_reports_thick_mode_failure(app_factory, monkeypatch):
+    import flameo.flameo as framework
+
+    monkeypatch.setattr(framework, "_oracle_lib_dir", None)
+
+    def fail(**kwargs):
+        raise RuntimeError("DPI-1047: Cannot locate a 64-bit Oracle Client library")
+
+    module = _fake_thick_oracle_module(
+        SyncOracleConn(), init_oracle_client=fail, is_thin_mode=lambda: True
+    )
+    monkeypatch.setitem(sys.modules, "oracledb", module)
+    app = app_factory(db_config={"db_type": DBType.Oracle, "lib_dir": "C:/missing/instantclient"})
+    with pytest.raises(ValueError, match="Could not initialize Oracle thick mode") as error:
+        await app.init_db_pool()
+    assert "DPI-1047" in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_oracle_lib_dir_skips_init_when_already_thick(app_factory, monkeypatch):
+    import flameo.flameo as framework
+
+    monkeypatch.setattr(framework, "_oracle_lib_dir", None)
+    calls = []
+    connection = SyncOracleConn()
+
+    module = _fake_thick_oracle_module(
+        connection,
+        init_oracle_client=lambda **kwargs: calls.append(kwargs),
+        is_thin_mode=lambda: False,
+    )
+    monkeypatch.setitem(sys.modules, "oracledb", module)
+    app = app_factory(db_config={"db_type": DBType.Oracle, "lib_dir": "C:/oracle/instantclient_19_33"})
+    await app.init_db_pool()
+    assert calls == []
+    assert app.DB_POOL is not None
+    await app.shutdown_db_pool()
+    assert connection.executed == ["SELECT 1 FROM DUAL"]
 
 
 @pytest.mark.asyncio

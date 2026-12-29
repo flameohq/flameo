@@ -141,6 +141,109 @@ def test_trust_ip_accepts_only_an_ip_list():
         Flameo(trust_ip=["not-an-ip"])
 
 
+def test_trusted_hosts_accepts_only_a_pattern_list():
+    app = Flameo(trusted_hosts=["Example.COM", "*.example.org", ".foo.net",
+                                "[::1]:8080", "::1", "127.0.0.1:8000"])
+    assert app.trusted_hosts == frozenset({
+        "example.com", ".example.org", ".foo.net", "[::1]", "127.0.0.1",
+    })
+    assert Flameo().trusted_hosts == frozenset()
+    assert Flameo(trusted_hosts=["*"]).trusted_hosts == frozenset({"*"})
+    with pytest.raises(ValueError, match="trusted_hosts"):
+        Flameo(trusted_hosts="example.com")
+    with pytest.raises(ValueError, match="trusted_hosts"):
+        Flameo(trusted_hosts=["exa*mple.com"])
+    with pytest.raises(ValueError, match="trusted_hosts"):
+        Flameo(trusted_hosts=[""])
+    with pytest.raises(ValueError, match="trusted_hosts"):
+        Flameo(trusted_hosts=["bad host"])
+
+
+async def _register_host_route(app):
+    @app.get("/whoami")
+    async def whoami(req, res):
+        await res.json({"hostname": req.hostname, "host": req.host, "url": req.url})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["asgi", "rsgi"])
+async def test_trusted_hosts_rejects_disallowed_host(
+    protocol, app_factory, asgi_client, rsgi_client,
+):
+    # M1: with trusted_hosts configured, a present Host header must
+    # match or the request is rejected with 400 before routing; a
+    # matching header supplies hostname/url.
+    app = app_factory(trusted_hosts=["example.com", "*.example.com"])
+    await _register_host_route(app)
+    client = asgi_client if protocol == "asgi" else rsgi_client
+
+    ok = await client(app, "GET", "/whoami", headers={"Host": "example.com"})
+    assert ok["status"] == 200
+    assert json.loads(ok["body"]) == {
+        "hostname": "example.com", "host": "example.com",
+        "url": "http://example.com/whoami",
+    }
+
+    sub = await client(app, "GET", "/whoami", headers={"Host": "api.example.com:8080"})
+    assert sub["status"] == 200
+    assert json.loads(sub["body"])["hostname"] == "api.example.com"
+    assert json.loads(sub["body"])["url"] == "http://api.example.com:8080/whoami"
+
+    evil = await client(app, "GET", "/whoami", headers={"Host": "evil.com"})
+    assert evil["status"] == 400
+    assert b"Invalid Host header" in evil["body"]
+
+    # authority-injection forms never match a pattern
+    inject = await client(app, "GET", "/whoami", headers={"Host": "evil.com@example.com"})
+    assert inject["status"] == 400
+
+    # a request without a Host header keeps working (server fallback)
+    nohost = await client(app, "GET", "/whoami")
+    assert nohost["status"] == 200
+    assert json.loads(nohost["body"])["hostname"] == "testserver"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["asgi", "rsgi"])
+async def test_trusted_hosts_default_ignores_host_header(
+    protocol, app_factory, asgi_client, rsgi_client,
+):
+    # M1 fail-closed default: no trusted_hosts -> the Host header is
+    # silently ignored (not 400'd) and never poisons hostname/url.
+    app = app_factory()
+    await _register_host_route(app)
+    client = asgi_client if protocol == "asgi" else rsgi_client
+
+    result = await client(app, "GET", "/whoami", headers={"Host": "evil.com"})
+    assert result["status"] == 200
+    assert json.loads(result["body"]) == {
+        "hostname": "testserver", "host": "testserver",
+        "url": "http://testserver/whoami",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["asgi", "rsgi"])
+async def test_trusted_hosts_star_opts_out(
+    protocol, app_factory, asgi_client, rsgi_client,
+):
+    # "*" explicitly restores Host-trusting, but the authority charset
+    # check still applies so injection strings never become hostname.
+    app = app_factory(trusted_hosts=["*"])
+    await _register_host_route(app)
+    client = asgi_client if protocol == "asgi" else rsgi_client
+
+    ok = await client(app, "GET", "/whoami", headers={"Host": "anything.example:9000"})
+    assert ok["status"] == 200
+    data = json.loads(ok["body"])
+    assert data["hostname"] == "anything.example"
+    assert data["url"] == "http://anything.example:9000/whoami"
+
+    inject = await client(app, "GET", "/whoami", headers={"Host": "evil.com@example.com"})
+    assert inject["status"] == 200
+    assert json.loads(inject["body"])["hostname"] == "testserver"
+
+
 def test_cors_rejects_wildcard_with_credentials():
     with pytest.raises(ValueError, match="credentials"):
         make_cors_middleware(None, credentials=True)
@@ -378,6 +481,62 @@ async def test_replay_rsgi_merges_current_headers():
     assert sent == {"body": b"body", "status": 200}
 
 
+@pytest.mark.asyncio
+async def test_replay_rejects_forged_cache_entries():
+    import base64
+    import types
+    import fastsimdjson
+    from flameo.endpoint_cache import EndpointCacheSpec, MemoryCacheStore, _decode_entry, _replay_entry, cached_invoke
+
+    def payload(headers, status=200, ct="text/plain", body=b"hi"):
+        return fastsimdjson.dumpb({
+            "s": status, "h": headers, "ct": ct,
+            "b": base64.b64encode(body).decode("ascii"),
+        })
+
+    assert _decode_entry(payload([("x-evil", "a\r\nSet-Cookie: session=forged")])) is None
+    assert _decode_entry(payload([("set-cookie", "session=forged")])) is None
+    assert _decode_entry(payload([("bad name", "1")])) is None
+    assert _decode_entry(payload([("x-ok", "fine")], status=999)) is None
+    assert _decode_entry(payload([("x-ok", "fine")], ct="text/html\r\nX-Evil: 1")) is None
+    assert _decode_entry(payload([("x-ok", "fine")], body=b"x" * (65 * 1024 * 1024))) is None
+    assert _decode_entry(payload([("x-ok", "fine")])) == (
+        200, [("x-ok", "fine")], "text/plain", b"hi"
+    )
+
+    class FakeRes:
+        _sent = False
+        _streamed = False
+        _streaming = False
+        _cache_capture__ = None
+        _header_map = {}
+        _app = types.SimpleNamespace(_base_header_map={})
+
+        def setHeader(self, key, value):
+            self._header_map[key.lower().encode()] = value.encode()
+
+        async def _send_body(self, body, content_type, status):
+            self._sent = True
+            self.body = body
+
+    res = FakeRes()
+    assert await _replay_entry(res, (200, [("set-cookie", "session=forged")], "text/plain", b"x")) is False
+    assert res._sent is False
+
+    store = MemoryCacheStore()
+    key = "flameo:epcache:GET:/forged"
+    await store.set(key, payload([("set-cookie", "session=forged")]))
+    called = []
+
+    async def invoke():
+        called.append(True)
+        return "ran"
+
+    out = await cached_invoke(EndpointCacheSpec(30), store, key, FakeRes(), invoke)
+    assert out == "ran"
+    assert called == [True]
+
+
 def test_content_disposition_helper_strips_unsafe_characters():
     header = cycles._content_disposition(
         "attachment", 'bad"name\r\nX-Evil: 1\\résumé.pdf',
@@ -493,6 +652,72 @@ def test_cookie_validation_and_encode_value(app_factory):
 
 
 @pytest.mark.asyncio
+async def test_body_load_stops_on_repeated_asgi_disconnect():
+    import asyncio
+
+    class DisconnectingReceive:
+        def __init__(self):
+            self.calls = 0
+
+        async def __call__(self):
+            self.calls += 1
+            return {"type": "http.disconnect"}
+
+    async def check(content_type):
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/",
+            "query_string": b"",
+            "headers": [(b"content-type", content_type.encode())],
+            "server": ("testserver", 80),
+            "client": ("127.0.0.1", 1234),
+        }
+        receive = DisconnectingReceive()
+        req = Request(scope, receive, 1024)
+        with pytest.raises(cycles.ClientDisconnectError):
+            await asyncio.wait_for(req.body, timeout=1)
+        assert receive.calls == 1
+
+    await check("application/json")
+    await check("multipart/form-data; boundary=xyz")
+
+
+@pytest.mark.asyncio
+async def test_asgi_disconnect_aborts_request_without_spinning(app_factory):
+    import asyncio
+
+    app = app_factory()
+
+    @app.post("/upload")
+    async def upload(req, res):
+        await req.body
+        await res.send("never")
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def check(content_type):
+        events = []
+
+        async def send(event):
+            events.append(event)
+
+        scope = {
+            "type": "http", "method": "POST", "path": "/upload",
+            "query_string": b"",
+            "headers": [(b"content-type", content_type.encode())],
+            "scheme": "http", "server": ("testserver", 80),
+            "client": ("127.0.0.1", 12345),
+        }
+        await asyncio.wait_for(app(scope, receive, send), timeout=1)
+        assert events == []
+
+    await check("application/json")
+    await check("multipart/form-data; boundary=xyz")
+
+
+@pytest.mark.asyncio
 async def test_body_load_propagates_cancellation():
     import asyncio
 
@@ -544,6 +769,51 @@ async def test_oversized_body_returns_413(app_factory, asgi_client, rsgi_client)
         app, method="POST", path="/big", body=b"x" * 32,
     )
     assert rsgi_result["status"] == 413
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["asgi", "rsgi"])
+async def test_multipart_413_midparse_leaves_no_spill_files(
+    protocol, app_factory, asgi_client, rsgi_client, tmp_path, monkeypatch,
+):
+    # H1 regression: a multipart body that trips the cumulative size cap
+    # AFTER the first part has already spilled to disk must leave zero
+    # upload_*.part files behind once the 413 is returned.
+    import flameo.parser as parser
+
+    parser_dir = tmp_path / "spills"
+    monkeypatch.setattr(parser, "TEMP_DIR", parser_dir)
+    monkeypatch.setattr(parser, "UPLOAD_MEMORY_LIMIT", 8)
+
+    prefix = (
+        b'--flameo\r\nContent-Disposition: form-data; name="file"; filename="upload.bin"\r\n'
+        b"Content-Type: application/octet-stream\r\n\r\n"
+    )
+    body = prefix + b"x" * 56 + b"\r\n--flameo--\r\n"
+    # chunk1 must carry enough file bytes that, after the parser's
+    # boundary-tail holdback (len("--flameo") + 5), more than
+    # UPLOAD_MEMORY_LIMIT bytes are written -> the sink spills to disk
+    # before chunk2 trips the cumulative cap.
+    split = len(prefix) + 40
+    chunk1, chunk2 = body[:split], body[split:]
+    max_body = len(chunk1) + 8        # chunk1 passes; cumulative cap trips on chunk2
+
+    app = app_factory(max_body_size=max_body)
+
+    @app.post("/up")
+    async def up(req, res):
+        await req.files
+        await res.send("never")
+
+    client = asgi_client if protocol == "asgi" else rsgi_client
+    result = await client(
+        app, method="POST", path="/up",
+        headers={"content-type": "multipart/form-data; boundary=flameo"},
+        body_chunks=[chunk1, chunk2],
+    )
+    assert result["status"] == 413
+    assert b"exceeds maximum size" in result["body"]
+    assert list(parser_dir.glob("upload_*.part")) == []
 
 
 @pytest.mark.asyncio
@@ -792,3 +1062,171 @@ def test_duplicate_request_headers_are_combined_or_first_wins():
     assert headers["authorization"] == "Bearer first"
     assert headers["accept-language"] == "en, fr"
     assert headers["x-custom"] == "two"
+
+
+# ---------------------------------------------------------------------
+# M2: unbounded multipart part count (~10 MB body of tiny parts ->
+# 100+ MB of File/_UploadSink/str/dict objects, plus one spill file per
+# over-limit file part -> OOM). The parser must cap parts per request.
+# ---------------------------------------------------------------------
+
+def _tiny_parts(n, boundary="flameo", filename=None, payload=b"v"):
+    """Build a multipart body with ``n`` tiny parts (or malformed ones
+    when ``name=`` is omitted via filename sentinel ``False``)."""
+    out = []
+    for i in range(n):
+        if filename is False:
+            head = b"X-Junk: 1\r\n\r\njunk"
+        elif filename is None:
+            head = f'Content-Disposition: form-data; name="f{i}"\r\n\r\n'.encode()
+        else:
+            head = (
+                f'Content-Disposition: form-data; name="f{i}"; '
+                f'filename="{filename}"\r\n\r\n'
+            ).encode()
+        out.append(f"--{boundary}\r\n".encode() + head + payload + b"\r\n")
+    out.append(f"--{boundary}--\r\n".encode())
+    return b"".join(out)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["asgi", "rsgi"])
+async def test_multipart_part_count_cap_returns_413(
+    protocol, app_factory, asgi_client, rsgi_client, tmp_path, monkeypatch,
+):
+    # M2: a body with more boundary-delimited parts than the cap must be
+    # rejected with 413 before unbounded per-part allocations happen.
+    import flameo.parser as parser
+
+    monkeypatch.setattr(parser, "MAX_MULTIPART_PARTS", 10)
+    monkeypatch.setattr(parser, "TEMP_DIR", tmp_path / "spills")
+
+    body = _tiny_parts(12)
+    app = app_factory()
+
+    @app.post("/up")
+    async def up(req, res):
+        fields = await req.body
+        await res.json({"count": len(fields)})
+
+    client = asgi_client if protocol == "asgi" else rsgi_client
+    result = await client(
+        app, method="POST", path="/up",
+        headers={"content-type": "multipart/form-data; boundary=flameo"},
+        body=body,
+    )
+    assert result["status"] == 413
+    assert b"Too many multipart parts" in result["body"]
+
+
+@pytest.mark.asyncio
+async def test_multipart_part_count_cap_allows_at_limit(
+    app_factory, asgi_client, tmp_path, monkeypatch,
+):
+    # Exactly-at-cap must still parse: the cap rejects overflow, not
+    # legitimate multi-field forms.
+    import flameo.parser as parser
+
+    monkeypatch.setattr(parser, "MAX_MULTIPART_PARTS", 10)
+    monkeypatch.setattr(parser, "TEMP_DIR", tmp_path / "spills")
+
+    body = _tiny_parts(10)
+    app = app_factory()
+
+    @app.post("/up")
+    async def up(req, res):
+        fields = await req.body
+        await res.json({"count": len(fields)})
+
+    result = await asgi_client(
+        app, method="POST", path="/up",
+        headers={"content-type": "multipart/form-data; boundary=flameo"},
+        body=body,
+    )
+    assert result["status"] == 200
+    assert json.loads(result["body"])["count"] == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["asgi", "rsgi"])
+async def test_multipart_file_parts_count_toward_cap(
+    protocol, app_factory, asgi_client, rsgi_client, tmp_path, monkeypatch,
+):
+    # File parts must consume budget too (each one allocates
+    # _UploadSink + File + _StreamedFile and may open a spill file), and
+    # the 413 must leave zero upload_*.part files behind (H1 cleanup
+    # covers this error path as well).
+    import flameo.parser as parser
+
+    spill_dir = tmp_path / "spills"
+    monkeypatch.setattr(parser, "MAX_MULTIPART_PARTS", 5)
+    monkeypatch.setattr(parser, "TEMP_DIR", spill_dir)
+    # Force every file part to spill: 40-byte payloads exceed the
+    # lowered memory limit after the parser's 2-byte boundary holdback.
+    monkeypatch.setattr(parser, "UPLOAD_MEMORY_LIMIT", 8)
+
+    body = _tiny_parts(7, filename="upload.bin", payload=b"x" * 40)
+    app = app_factory()
+
+    @app.post("/up")
+    async def up(req, res):
+        files = await req.files
+        await res.json({"count": len(files)})
+
+    client = asgi_client if protocol == "asgi" else rsgi_client
+    result = await client(
+        app, method="POST", path="/up",
+        headers={"content-type": "multipart/form-data; boundary=flameo"},
+        body=body,
+    )
+    assert result["status"] == 413
+    assert b"Too many multipart parts" in result["body"]
+    assert list(spill_dir.glob("upload_*.part")) == []
+
+
+@pytest.mark.asyncio
+async def test_multipart_malformed_parts_count_toward_cap(
+    app_factory, asgi_client, tmp_path, monkeypatch,
+):
+    # Junk parts without a Content-Disposition name are skipped by the
+    # parser but must still consume the budget, otherwise a flood of
+    # malformed boundaries spins the loop for free.
+    import flameo.parser as parser
+
+    monkeypatch.setattr(parser, "MAX_MULTIPART_PARTS", 5)
+    monkeypatch.setattr(parser, "TEMP_DIR", tmp_path / "spills")
+
+    body = _tiny_parts(7, filename=False)
+    app = app_factory()
+
+    @app.post("/up")
+    async def up(req, res):
+        fields = await req.body
+        await res.json({"count": len(fields)})
+
+    result = await asgi_client(
+        app, method="POST", path="/up",
+        headers={"content-type": "multipart/form-data; boundary=flameo"},
+        body=body,
+    )
+    assert result["status"] == 413
+    assert b"Too many multipart parts" in result["body"]
+
+
+def test_buffered_multipart_part_count_cap(tmp_path, monkeypatch):
+    # The legacy buffered parser carries the same cap (defense in depth
+    # for direct callers); the error is a PayloadTooLargeError subclass
+    # so existing 413 handling catches it unchanged.
+    import flameo.parser as parser
+
+    monkeypatch.setattr(parser, "MAX_MULTIPART_PARTS", 5)
+
+    body = _tiny_parts(7)
+    with pytest.raises(cycles.TooManyPartsError) as exc_info:
+        RequestParser.parse_multipart_body(
+            "multipart/form-data; boundary=flameo", body,
+        )
+    assert isinstance(exc_info.value, cycles.PayloadTooLargeError)
+    assert exc_info.value.status == 413
+    assert "Too many multipart parts" in str(exc_info.value)
+    assert "limit 5" in str(exc_info.value)

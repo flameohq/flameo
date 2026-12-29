@@ -23,6 +23,7 @@ import hashlib
 import hmac
 import json
 import os
+import random
 import time
 import warnings
 from collections import OrderedDict
@@ -31,6 +32,7 @@ import fastsimdjson
 
 _EPCACHE_PREFIX = "flameo:epcache:"
 _MEMORY_STORE_MAX = 1024
+_CACHE_EXPIRY_JITTER_MS = 1000
 
 _CACHE_WARNING = (
     "[flameo] Caching is disabled for HTTP methods other than GET and HEAD"
@@ -360,17 +362,98 @@ def _encode_entry(entry):
     })
 
 
+_MAX_REPLAY_HEADERS = 256
+_MAX_REPLAY_HEADER_NAME = 256
+_MAX_REPLAY_HEADER_VALUE = 65536
+_MAX_REPLAY_BODY = 64 * 1024 * 1024
+
+
+def _validate_replay_entry(entry):
+    """Validate a decoded cache entry before any of its parts reach a response.
+
+    Cache backends are a trust boundary: anyone able to write entries (e.g.
+    an unauthenticated Redis) could otherwise inject CR/LF into header
+    values, forge ``Set-Cookie``, or smuggle an unbounded body.
+    """
+    from .cycles import _validate_header_name, _validate_header_value
+
+    try:
+        status, headers, ct, body = entry
+    except (TypeError, ValueError):
+        return None
+    if isinstance(status, bool) or not isinstance(status, int) or not (100 <= status <= 599):
+        return None
+    if isinstance(ct, (bytes, bytearray)):
+        ct = ct.decode("latin-1")
+    if not isinstance(ct, str) or len(ct) > _MAX_REPLAY_HEADER_VALUE:
+        return None
+    try:
+        _validate_header_value(ct)
+    except ValueError:
+        return None
+    if not isinstance(body, (bytes, bytearray)) or len(body) > _MAX_REPLAY_BODY:
+        return None
+    if not isinstance(headers, (list, tuple)) or len(headers) > _MAX_REPLAY_HEADERS:
+        return None
+    clean = []
+    for pair in headers:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            return None
+        k, v = pair
+        if not isinstance(k, str) or len(k) > _MAX_REPLAY_HEADER_NAME:
+            return None
+        try:
+            _validate_header_name(k)
+        except ValueError:
+            return None
+        if k.lower() == "set-cookie":
+            return None
+        if isinstance(v, (list, tuple)):
+            if len(v) > 64:
+                return None
+            values = []
+            for item in v:
+                if not isinstance(item, str) or len(item) > _MAX_REPLAY_HEADER_VALUE:
+                    return None
+                try:
+                    _validate_header_value(item)
+                except ValueError:
+                    return None
+                values.append(item)
+            v = values
+        elif isinstance(v, str):
+            if len(v) > _MAX_REPLAY_HEADER_VALUE:
+                return None
+            try:
+                _validate_header_value(v)
+            except ValueError:
+                return None
+        else:
+            return None
+        clean.append((k, v))
+    return (status, clean, ct, bytes(body))
+
+
 def _decode_entry(payload):
     try:
         if isinstance(payload, (bytes, bytearray)):
             payload = payload.decode("utf-8")
         raw = fastsimdjson.loads(payload)
-        return (
+        if not isinstance(raw, dict):
+            return None
+        b64 = raw["b"]
+        max_b64 = ((_MAX_REPLAY_BODY + 2) // 3) * 4 + 4
+        if not isinstance(b64, str) or len(b64) > max_b64:
+            return None
+        body = base64.b64decode(b64, validate=True)
+        if len(body) > _MAX_REPLAY_BODY:
+            return None
+        return _validate_replay_entry((
             raw["s"],
-            [(k, v) for k, v in raw["h"]],
+            raw["h"],
             raw["ct"],
-            base64.b64decode(raw["b"]),
-        )
+            body,
+        ))
     except Exception:
         return None
 
@@ -442,7 +525,11 @@ async def _replay_entry(res, entry):
     state (keeping middleware headers set for this request), marks the
     hit, then lets ``_send_body`` re-apply session finalize,
     content-length and (per request) compression negotiation.
+    Returns ``False`` if the entry fails validation (caller treats as miss).
     """
+    entry = _validate_replay_entry(entry)
+    if entry is None:
+        return False
     status, headers, ct, body = entry
     ct_bytes = ct.encode("latin-1") if isinstance(ct, str) else ct
     if hasattr(res, "_header_map"):  # ASGI Response
@@ -473,6 +560,7 @@ async def _replay_entry(res, entry):
         res._hdr = merged
     res.setHeader("X-Flameo-Cache", "HIT")
     await res._send_body(body, ct_bytes, status)
+    return True
 
 
 async def _maybe_store(spec, client, key, capture, res, codec=None):
@@ -500,9 +588,16 @@ async def _maybe_store(spec, client, key, capture, res, codec=None):
             payload = codec.encrypt(key, payload)
     except Exception:
         return
-    ex = spec.ttl if isinstance(client, MemoryCacheStore) else spec.ex_redis
+    jitter_ms = random.randint(0, _CACHE_EXPIRY_JITTER_MS)
     try:
-        await client.set(key, payload, ex=ex)
+        if isinstance(client, MemoryCacheStore):
+            await client.set(key, payload, ex=spec.ttl + jitter_ms / 1000)
+        else:
+            await client.set(
+                key,
+                payload,
+                px=spec.ex_redis * 1000 + jitter_ms,
+            )
     except Exception:
         pass
 
@@ -526,8 +621,7 @@ async def cached_invoke(spec, store, key, res, invoke, codec=None):
             payload = codec.decrypt(key, payload)
         if payload is not None:
             entry = _decode_entry(payload)
-            if entry is not None:
-                await _replay_entry(res, entry)
+            if entry is not None and await _replay_entry(res, entry):
                 return None
     try:
         res.setHeader("X-Flameo-Cache", "MISS")

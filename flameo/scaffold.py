@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from typing import List, Tuple
 
-DB_CHOICES = ("sqlite", "postgresql", "mysql", "oracle", "mongodb")
+DB_CHOICES = ("sqlite", "postgresql", "mysql", "mariadb", "oracle", "mongodb")
 CACHE_CHOICES = ("redis", "valkey", "dragonfly")
 
 _DB_ENUM = {
     "sqlite": "SQLite",
     "postgresql": "PostgreSQL",
     "mysql": "MySQL",
+    "mariadb": "MariaDB",
     "oracle": "Oracle",
     "mongodb": "MongoDB",
 }
@@ -18,12 +19,14 @@ _DB_EXTRA = {
     "sqlite": "sqlite",
     "postgresql": "postgres",
     "mysql": "mysql",
+    "mariadb": "mysql",
     "oracle": "oracle",
     "mongodb": "mongo",
 }
 _DB_PORT = {
     "postgresql": "5432",
     "mysql": "3306",
+    "mariadb": "3306",
     "oracle": "1521",
 }
 _CACHE_ENUM = {
@@ -165,7 +168,7 @@ def build_env_source(database: str = "none", cache: str = "none") -> str:
 
     if database == "sqlite":
         sections.append("# SQLite\nDB_PATH=app.db")
-    elif database in ("postgresql", "mysql", "oracle"):
+    elif database in ("postgresql", "mysql", "mariadb", "oracle"):
         sections.append(
             "# Database\n"
             "DB_HOST=localhost\n"

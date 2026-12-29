@@ -370,6 +370,54 @@ def test_maybe_log_request_prints_without_loop(app_factory, capsys):
     assert "/x?a=1" in out
 
 
+def test_maybe_log_request_sanitizes_control_characters(app_factory, capsys):
+    # M7: %0d%0a / %1b arrive percent-DECODED in the ASGI path, so a
+    # hostile path must not split the access log into forged lines or
+    # carry terminal escapes. Colors are off under capsys (not a TTY),
+    # so any ESC byte in the output can only come from the input.
+    app = app_factory()
+    app._show_requests = True
+    app._maybe_log_request(
+        "GET",
+        '/x\r\n2026-01-01 00:00:00 "GET /admin HTTP/1.1" 200 0',
+        b"",
+        200, 3,
+    )
+    app._maybe_log_request("GET", "/red\x1b[31m", b"", 200, 3)
+    out = capsys.readouterr().out
+
+    assert "\r" not in out
+    assert "\x1b" not in out
+    assert '\n2026-01-01 00:00:00 "GET /admin' not in out
+    assert r"\r\n2026-01-01 00:00:00" in out
+    assert r"\x1b[31m" in out
+    # one physical line per request
+    assert len(out.splitlines()) == 2
+
+
+def test_maybe_log_request_redacts_sensitive_query_values(app_factory, capsys):
+    # M7: tokens and other secrets must never reach the access log;
+    # non-sensitive parameters stay byte-identical.
+    app = app_factory()
+    app._show_requests = True
+    app._maybe_log_request(
+        "GET", "/callback",
+        b"token=abc123&user=bob&api_key=zz&password=p&next=%2Fhome&%74oken=enc",
+        200, 3,
+    )
+    out = capsys.readouterr().out
+
+    assert "token=***" in out
+    assert "%74oken=***" in out  # percent-encoded key still matches
+    assert "api_key=***" in out
+    assert "password=***" in out
+    assert "user=bob" in out
+    assert "next=%2Fhome" in out
+    assert "abc123" not in out
+    assert "api_key=zz" not in out
+    assert "password=p" not in out
+
+
 @pytest.mark.asyncio
 async def test_maybe_log_request_schedules_task(app_factory):
     app = app_factory()

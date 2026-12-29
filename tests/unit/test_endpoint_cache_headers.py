@@ -40,9 +40,11 @@ class _FakeRedis:
     def __init__(self):
         self.d = {}
         self.last_ex = None
+        self.last_px = None
 
-    async def set(self, key, value, ex=None, nx=False):
+    async def set(self, key, value, ex=None, nx=False, px=None):
         self.last_ex = ex
+        self.last_px = px
         if isinstance(value, str):
             value = value.encode("utf-8")
         self.d[key] = value
@@ -90,6 +92,57 @@ def test_cache_key_validation(app_factory):
     app = app_factory(cache_key=b"bytes-key-0123456789")
     assert app._epcache_codec__ is not None
     assert app_factory()._epcache_codec__ is None
+
+
+def test_redis_cache_warns_about_cache_key_and_password(app_factory):
+    from flameo import CacheType
+
+    redis_config = {
+        "cache_type": CacheType.Redis,
+        "max_connections": 1,
+        "cache_url": "redis://localhost:6379/0",
+    }
+    with pytest.warns(UserWarning, match="strong password authentication in Redis") as caught:
+        app = app_factory(cache_config=redis_config)
+
+        @app.cache(ttl=30)
+        @app.get("/a")
+        async def a(req, res):
+            pass
+
+    message = str(caught[0].message)
+    assert "We recommend you to use cache_key for encrypting cache entries" in message
+    assert "Use strong password authentication in Redis if you don't already" in message
+
+    with warnings.catch_warnings(record=True) as none_caught:
+        warnings.simplefilter("always")
+        secure = app_factory(cache_config=redis_config, cache_key="redis-key-0123456789")
+
+        @secure.cache(ttl=30)
+        @secure.get("/b")
+        async def b(req, res):
+            pass
+
+    assert not [w for w in none_caught if "cache_key" in str(w.message)]
+
+
+def test_router_redis_cache_warns_about_cache_key(app_factory):
+    from flameo import CacheType
+
+    redis_config = {
+        "cache_type": CacheType.Redis,
+        "max_connections": 1,
+        "cache_url": "redis://localhost:6379/0",
+    }
+    router = Router()
+
+    @router.cache(ttl=30)
+    @router.get("/r")
+    async def r(req, res):
+        pass
+
+    with pytest.warns(UserWarning, match="strong password authentication in Redis"):
+        app_factory(cache_config=redis_config).use_router("/api", router)
 
 
 def test_plaintext_cache_warning_once_and_none_with_key(app_factory):
@@ -371,7 +424,8 @@ async def test_redis_path_encrypts_and_decrypts_bytes(app_factory, asgi_client):
     assert first["headers"]["x-flameo-cache"] == ["MISS"]
     assert second["headers"]["x-flameo-cache"] == ["HIT"]
     assert json.loads(second["body"])["value"] == secret_body
-    assert fake.last_ex == 30
+    assert fake.last_ex is None
+    assert 30000 <= fake.last_px <= 31000
     stored = next(iter(fake.d.values()))
     assert isinstance(stored, bytes)
     assert secret_body.encode() not in stored

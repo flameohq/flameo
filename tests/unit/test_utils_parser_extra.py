@@ -8,6 +8,7 @@ import pytest
 
 import flameo.parser as parser
 import flameo.flameo as utils
+from flameo.cycles import ClientDisconnectError, PayloadTooLargeError
 from flameo.parser import RequestParser
 from flameo.flameo import File
 
@@ -223,6 +224,90 @@ async def test_upload_to_inmemory_exists_and_replace(clean_tracked, tmp_path):
         await f.upload_to(str(tmp_path))
     out = await f.upload_to(str(tmp_path), replace=True)
     assert out.read_bytes() == b"new-content"
+
+
+@pytest.mark.asyncio
+async def test_upload_to_tempfile_exists_and_replace(clean_tracked, tmp_path):
+    # M3 regression: the spilled-to-disk branch must honor replace=False
+    # too. It used to call os.replace() unconditionally, so any upload
+    # larger than UPLOAD_MEMORY_LIMIT silently overwrote a client-named
+    # destination even though the in-memory branch raised.
+    dest = tmp_path / "a.txt"
+    dest.write_bytes(b"old")
+    src = tmp_path / "upload_spill.part"
+    src.write_bytes(b"new-content")
+    f = File(file_content=None, temp_path=src, filename="a.txt")
+
+    with pytest.raises(ValueError, match="already exists"):
+        await f.upload_to(str(tmp_path))
+    # The failed attempt must leave both the destination and the temp
+    # file untouched so a later replace=True retry can still succeed.
+    assert dest.read_bytes() == b"old"
+    assert f.temp_path == src
+    assert src.exists()
+
+    out = await f.upload_to(str(tmp_path), replace=True)
+    assert out == dest
+    assert dest.read_bytes() == b"new-content"
+    assert f.temp_path is None
+    assert not src.exists()
+
+
+@pytest.mark.asyncio
+async def test_upload_to_tempfile_race_lost_raises(clean_tracked, tmp_path, monkeypatch):
+    # The exists -> os.replace race is closed by claiming the
+    # destination with O_EXCL first; losing that race must raise the
+    # same ValueError and leave the temp file intact.
+    import os as _os
+
+    src = tmp_path / "upload_race.part"
+    src.write_bytes(b"payload")
+    dest_dir = tmp_path / "dest"
+    dest_dir.mkdir()
+    f = File(file_content=None, temp_path=src, filename="r.bin")
+
+    real_open = _os.open
+
+    def fake_open(path, flags, *args, **kwargs):
+        if flags & getattr(_os, "O_EXCL", 0):
+            raise FileExistsError(17, "exists", str(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(_os, "open", fake_open)
+    with pytest.raises(ValueError, match="already exists"):
+        await f.upload_to(str(dest_dir))
+    assert src.exists()
+    assert f.temp_path == src
+    assert not (dest_dir / "r.bin").exists()
+    f._drop_temp()
+    f._unregister()
+
+
+@pytest.mark.asyncio
+async def test_upload_to_inmemory_race_lost_raises(clean_tracked, tmp_path, monkeypatch):
+    # Same exclusive-create conversion on the in-memory branch: when the
+    # destination is absent at the exists-check but another writer wins
+    # before the "xb" open, the FileExistsError must surface as the
+    # documented ValueError instead of truncating the winner's file.
+    class _FakeAiofiles:
+        @staticmethod
+        def open(path, mode="r", **kwargs):
+            assert mode == "xb"  # replace=False must request exclusivity
+
+            class _Ctx:
+                async def __aenter__(self):
+                    raise FileExistsError(17, "exists", str(path))
+
+                async def __aexit__(self, *exc):
+                    return False
+
+            return _Ctx()
+
+    monkeypatch.setitem(sys.modules, "aiofiles", _FakeAiofiles)
+    f = File(file_content=b"new-content", filename="b.txt")
+    with pytest.raises(ValueError, match="already exists"):
+        await f.upload_to(str(tmp_path))
+    assert not (tmp_path / "b.txt").exists()
 
 
 @pytest.mark.asyncio
@@ -489,6 +574,59 @@ async def test_streaming_file_eof_malformed_unlink_oserror(parser_tmp, monkeypat
     fields, files, paths = await parser.parse_multipart_body_streaming(
         "multipart/form-data; boundary=B", _aiter([data]))
     assert files == {} and paths == []
+
+
+@pytest.mark.asyncio
+async def test_streaming_midparse_413_cleans_active_and_finalized_spills(
+    parser_tmp, monkeypatch
+):
+    # H1 regression: a PayloadTooLargeError raised mid-stream must remove
+    # both the finalized spill from the first part and the in-flight
+    # spill of the part being streamed when the error hits, then
+    # propagate the original error unchanged.
+    monkeypatch.setattr(parser, "UPLOAD_MEMORY_LIMIT", 8)
+    big = b"A" * 32
+    head = (
+        b'--B\r\nContent-Disposition: form-data; name="f1"; filename="a.bin"\r\n'
+        b"Content-Type: application/octet-stream\r\n\r\n" + big +
+        b'\r\n--B\r\nContent-Disposition: form-data; name="f2"; filename="b.bin"\r\n'
+        b"Content-Type: application/octet-stream\r\n\r\n" + big
+    )
+
+    async def gen():
+        yield head
+        raise PayloadTooLargeError(16)
+
+    with pytest.raises(PayloadTooLargeError):
+        await parser.parse_multipart_body_streaming(
+            "multipart/form-data; boundary=B", gen()
+        )
+    assert list(parser_tmp.glob("upload_*.part")) == []
+
+
+@pytest.mark.asyncio
+async def test_streaming_client_disconnect_cleans_prior_spills(
+    parser_tmp, monkeypatch
+):
+    # H1 regression: an exception raised while reading a non-file field
+    # (no active sink) must still unlink spills from earlier parts.
+    monkeypatch.setattr(parser, "UPLOAD_MEMORY_LIMIT", 8)
+    big = b"B" * 32
+    head = (
+        b'--B\r\nContent-Disposition: form-data; name="f1"; filename="a.bin"\r\n'
+        b"Content-Type: application/octet-stream\r\n\r\n" + big +
+        b'\r\n--B\r\nContent-Disposition: form-data; name="note"\r\n\r\npartial'
+    )
+
+    async def gen():
+        yield head
+        raise ClientDisconnectError()
+
+    with pytest.raises(ClientDisconnectError):
+        await parser.parse_multipart_body_streaming(
+            "multipart/form-data; boundary=B", gen()
+        )
+    assert list(parser_tmp.glob("upload_*.part")) == []
 
 
 @pytest.mark.asyncio

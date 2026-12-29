@@ -18,6 +18,35 @@ from typing import Optional
 _MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MiB
 
 
+# M7: control-character escapes for log text. Line breaks become the
+# two-character sequences \n / \r (visible, one physical line per
+# record) and every other C0/DEL byte — including ESC, which is what
+# ANSI/CSI terminal sequences start with — becomes \xNN, so a hostile
+# payload or exception message can neither forge log lines nor drive
+# the terminal when the file is tailed.
+_LINE_BREAK_ESCAPES = (("\r\n", "\\r\\n"), ("\r", "\\r"), ("\n", "\\n"))
+
+
+def _sanitize_log_text(text) -> str:
+    """Neutralise CR/LF and control bytes in ``text`` (kept visible).
+
+    Applied in the writer process right before a record hits disk, so
+    every ``logger.*`` call site is covered: task payloads, exception
+    text and tracebacks all pass through here exactly once.
+    """
+    if not isinstance(text, str):
+        text = str(text)
+    for raw, escaped in _LINE_BREAK_ESCAPES:
+        if raw in text:
+            text = text.replace(raw, escaped)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        text = "".join(
+            ch if ord(ch) >= 0x20 and ord(ch) != 0x7F else f"\\x{ord(ch):02x}"
+            for ch in text
+        )
+    return text
+
+
 def _spawn_context():
     get_context = getattr(mp, "get_context", None)
     if get_context is None:
@@ -182,6 +211,13 @@ def _writer_process_main(log_dir_str: str, queue: "mp.Queue", max_bytes: int = _
             msg=msg, args=args, exc_info=None,
             extra={"caller_info": caller_info},
         )
+        # M7: flatten the formatted message to a single sanitized line
+        # (visible escapes for CR/LF and control bytes) so hostile task
+        # payloads or exception text cannot forge records or drive the
+        # terminal. ``args`` are folded in here because getMessage()
+        # would otherwise re-expand them after sanitization.
+        record.msg = _sanitize_log_text(record.getMessage())
+        record.args = ()
         # ``makeRecord`` overwrites ``created``; restore producer-side
         # timestamp so the filename + line order reflect when
         # ``logger.info(...)`` was actually invoked.

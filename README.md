@@ -9,13 +9,13 @@
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)](https://github.com/flameohq/flameo/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/flameohq/flameo)
-[![Version](https://img.shields.io/badge/version-0.2.0-blue)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-1.0.0-blue)](pyproject.toml)
 [![Protocols](https://img.shields.io/badge/protocols-ASGI%20%7C%20RSGI-ff6b35)](#asgi-rsgi-and-uvloop)
 
 </div>
 
 <p align="center">
-    <em>A Fast, Flexible, Batteries-Included Framework. Syntax are as easy as you can think</em>
+    <em>a fast, token efficient, batteries-included framework.</em>
 </p>
 
 
@@ -30,6 +30,13 @@ app = Flameo()
 async def home(req, res):
     await res.json({"message": "Hello from Flameo 🔥"})
 ```
+
+## Why Flameo?
+- **Faster by design** 🚀 - **Flameo** speaks Granian's native RSGI protocol and also Uvicorn/Hypercorn's ASGI protocol. On benchmark it [beats](https://flameo.fyi/benchmark) the likes of FastAPI, Robyn and Sanic.
+- **Built-in Named dependencies** - Type `db`, `cache`, `app` or `state` in the handler signature and the managed object arrives.
+- **No framework under the framework** - The core framework depends only on `fastsimdjson`, `pydantic` and `uvloop` (on Linux and macOS). No Starlette, no ASGI toolkit, no wrapper around a wrapper. What you write is what you debug.
+- **Batteries included** - Managed DB and cache pools, pydantic validation with file upload, sessions, static files, managed background services, scheduled jobs, templates, rate limiting, compression, CORS and OpenAPI docs all out of the box.
+
 
 ### Name it and you get it
 Handlers receive standard `request` and `response` objects. Add `db`, `cache`, `app` or `state` to the signature and **Flameo** injects the managed database handle, cache instance, app instance and app state.
@@ -57,30 +64,47 @@ async def counter(req, res, state):        # shared app state
 
 There is no need to reach through `req.app.state`, `req.app` or fetch handles manually - just name the parameter and **Flameo** hands you the object directly.
 
+### One model, JSON or multipart.
 
-## Why Flameo?
-- **Faster by design** 🚀 - **Flameo** speaks Granian's native RSGI protocol and also Uvicorn/Hypercorn's ASGI protocol. On benchmark it [beats](https://flameo.fyi/benchmark.html) the likes of FastAPI, Robyn and Sanic.
-- **Built-in Named dependencies** - Type `db`, `cache`, `app` or `state` in the handler signature and the managed object arrives.
-- **No framework under the framework** - The core framework depends only on `fastsimdjson`, `pydantic` and `uvloop` (on Linux and macOS). No Starlette, no ASGI toolkit, no wrapper around a wrapper. What you write is what you debug.
-- **Batteries included** - Managed DB and cache pools, pydantic validation with file upload, sessions, static files, managed background services, templates, rate limiting, compression, CORS and OpenAPI docs all out of the box.
+Pydantic validation also works with files. The same `request` object can hold `File` fields - just use the `File` model provided by `flameo`.
+
+```python
+from pydantic import BaseModel
+from flameo import File
+
+class Product(BaseModel):
+    title: str
+    price: float
+    photo: File
+    description: str
+
+@app.post("/listings")
+async def create_listing(data: Product, res):
+    # your logic here
+    await res.json({"title": data.title, "photo": data.photo.filename}, status=201)
+```
+
+You can also include `Optional[File]`, `List[File]` or even nested models of your choice.
+
 
 ## Features
-- **Middleware** ⛓️ - global, router, and per-route, sync or async.
-- **Dependency injection** 💉 - `db`, `cache`, `app`, and `state` parameters.
+- **Middlewares** ⛓️ - global, router and per-route, sync or async.
+- **Databases** 🗄️ - framework-managed pools for SQLite, PostgreSQL, MySQL, MariaDB, Oracle and MongoDB.
+- **Dependency injection** 💉 - `db`, `cache`, `app` and `state` parameters.
 - **Validation** ✅ - Pydantic request bodies and uploaded files with structured errors.
+- **Background tasks** 🧵 - durable background tasks both with and without RabbitMQ.
+- **Job schedulers** ⏰ - startup, interval, time-of-day, weekday and month-day jobs.
 - **Template rendering** 🖼️ - built in with Jinja2.
-- **Streaming** 🌊 - chunked responses and Server-Sent Events.
 - **Static files** 📁 - built-in serving with ETag and cache validators.
-- **Compression** 🗜️ - out of the box with gzip, deflate, Brotli, and Zstandard.
+- **Compression** 🗜️ - out of the box with gzip, deflate, brotli and zstandard.
 - **Caching** ⚡ - built in both with and without Redis, with framework-managed pools.
 - **Rate limiting** 🚦 - per endpoint or per key.
 - **Sessions and CORS** 🍪 - signed cookies and configurable CORS.
-- **Databases** 🗄️ - framework-managed pools for SQLite, PostgreSQL, MySQL, Oracle, and MongoDB.
 - **API docs** 📚 - OpenAPI with Swagger UI and ReDoc.
-- **Lifecycle** 🧭 - startup and shutdown hooks.
-- **Background tasks** 🧵 - durable background tasks both with and without RabbitMQ.
+- **CLI** 🧰 - project scaffolding, router generation and a Granian RSGI runner.
+- **Streaming** 🌊 - chunked responses and Server-Sent Events.
 - **Logging** 📝 - built-in request logging.
-- **CLI** 🧰 - project scaffolding, router generation, and a Granian RSGI runner.
+- **Lifecycle** 🧭 - startup and shutdown hooks.
 - **Request limits** 🛠️ - configurable body-size limits.
 
 ## Quick Start
@@ -113,16 +137,17 @@ Replace `postgres` with `mysql`, `sqlite`, `oracle`, or `mongo` for your databas
 | Extra | Adds |
 | --- | --- |
 | `postgres` | PostgreSQL driver (`asyncpg`) |
-| `mysql` | MySQL driver (`asyncmy` + `cryptography`) |
+| `mysql` | MySQL and MariaDB driver (`asyncmy` + `cryptography`) |
 | `oracle` | Oracle driver (`oracledb`) |
 | `sqlite` | SQLite driver (`aiosqlite`; installed by default) |
 | `mongo` | MongoDB driver (`pymongo`) |
 | `database` | All five database drivers |
-| `cache` | Redis client support (works with Redis, Valkey, and Dragonfly) |
+| `cache` | Redis client support (works with Redis, Valkey and Dragonfly) |
 | `rabbitmq` | RabbitMQ worker support (`aio-pika`) |
 | `templates` | Jinja2 template rendering |
 | `compression` | Brotli and Zstandard codecs |
 | `test` | Test and development dependencies |
+
 
 
 ## Documentation
@@ -130,7 +155,7 @@ Replace `postgres` with `mysql`, `sqlite`, `oracle`, or `mongo` for your databas
 - [Feature tour](#features)
 - [CLI](https://flameo.fyi/cli)
 - [Optional extras](#optional-extras)
-- [Load-test benchmarks](benchmarks/README.md)
+- [Benchmarks](https://flameo.fyi/benchmark)
 - [Test scope and coverage map](tests/README.md)
 
 ## Contributing
@@ -139,8 +164,7 @@ Contributions are welcome.
 
 - **Report a bug** - open an issue with a minimal reproduction.
 - **Propose a feature** - describe the behavior you want to add.
-- **Send a pull request** - keep changes focused and add tests for new features.
-- **Improve the docs** - examples and clarifications are always appreciated.
+- **Send a pull request** - keep changes focused, target for least amount of code, add tests for new features, add proper explanation.
 
 ## License
 

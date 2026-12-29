@@ -12,7 +12,16 @@ from flameo import DBType, Flameo, Router, TransactionError
 _DATABASES = {
     "postgresql": (DBType.PostgreSQL, "5432"),
     "mysql": (DBType.MySQL, "3306"),
-    "oracle": (DBType.Oracle, "1521"),
+    "mariadb": (DBType.MariaDB, "3306"),
+    "oracle_thin": (DBType.Oracle, "1521"),
+    "oracle_thick": (DBType.Oracle, "1521"),
+}
+
+_MYSQL_BACKENDS = ("mysql", "mariadb")
+_ORACLE_BACKENDS = ("oracle_thin", "oracle_thick")
+_ORACLE_ENV_PREFIX = {
+    "oracle_thin": "FLAMEO_TEST_ORACLE_THIN_",
+    "oracle_thick": "FLAMEO_TEST_ORACLE_THICK_",
 }
 
 _PROCEDURE_SQL = {
@@ -75,6 +84,23 @@ _PROCEDURE_SQL = {
 }
 
 
+def _procedure_sql(backend):
+    if backend in _MYSQL_BACKENDS:
+        key = "mysql"
+    elif backend in _ORACLE_BACKENDS:
+        key = "oracle"
+    else:
+        key = backend
+    return _PROCEDURE_SQL[key]
+
+
+def _assert_oracle_mode(backend):
+    if backend in _ORACLE_BACKENDS:
+        import oracledb
+
+        assert oracledb.is_thin_mode() is (backend == "oracle_thin")
+
+
 async def _run_procedure_sql(app, backend, statements):
     async with app.DB_POOL.acquire() as conn:
         if backend == "postgresql":
@@ -89,28 +115,36 @@ async def _run_procedure_sql(app, backend, statements):
 
 def _database_config(backend):
     db_type, default_port = _DATABASES[backend]
-    prefix = f"FLAMEO_TEST_{backend.upper()}_"
+    prefix = _ORACLE_ENV_PREFIX.get(backend, f"FLAMEO_TEST_{backend.upper()}_")
     names = {
         "host": prefix + "HOST",
         "username": prefix + "USER",
         "password": prefix + "PASSWORD",
         "database": prefix + "DATABASE",
     }
-    missing = [env_name for env_name in names.values() if env_name not in os.environ]
+    required = list(names.values())
+    if backend == "oracle_thick":
+        required.append(prefix + "LIB_DIR")
+    missing = [env_name for env_name in required if not os.environ.get(env_name)]
     if missing:
         pytest.skip(f"Set {', '.join(missing)} to enable the {backend} integration test")
 
-    return {
+    config = {
         "db_type": db_type,
         **{key: os.environ[env_name] for key, env_name in names.items()},
         "port": int(os.getenv(prefix + "PORT", default_port)),
         "min_size": 1,
         "max_size": 2,
     }
+    if backend in _MYSQL_BACKENDS:
+        config["allow_public_key_retrieval"] = True
+    if backend == "oracle_thick":
+        config["lib_dir"] = os.environ[prefix + "LIB_DIR"]
+    return config
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("backend", ["postgresql", "mysql", "oracle"])
+@pytest.mark.parametrize("backend", ["postgresql", "mysql", "mariadb", "oracle_thin", "oracle_thick"])
 @pytest.mark.parametrize("protocol", ["asgi", "rsgi"])
 @pytest.mark.asyncio
 async def test_live_database_injection_for_app_and_router(
@@ -122,7 +156,9 @@ async def test_live_database_injection_for_app_and_router(
     query_by_backend = {
         "postgresql": "SELECT 1 AS value",
         "mysql": "SELECT 1 AS value",
-        "oracle": "SELECT 1 AS value FROM DUAL",
+        "mariadb": "SELECT 1 AS value",
+        "oracle_thin": "SELECT 1 AS value FROM DUAL",
+        "oracle_thick": "SELECT 1 AS value FROM DUAL",
     }
     query = query_by_backend[backend]
 
@@ -137,6 +173,7 @@ async def test_live_database_injection_for_app_and_router(
     client = asgi_client if protocol == "asgi" else rsgi_client
     try:
         await app.init_db_pool()
+        _assert_oracle_mode(backend)
         for path in ("/database", "/api/database"):
             response = await client(app, path=path)
             assert response["status"] == 200
@@ -146,7 +183,7 @@ async def test_live_database_injection_for_app_and_router(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("backend", ["postgresql", "mysql", "oracle"])
+@pytest.mark.parametrize("backend", ["postgresql", "mysql", "mariadb", "oracle_thin", "oracle_thick"])
 @pytest.mark.parametrize("protocol", ["asgi", "rsgi"])
 @pytest.mark.parametrize("mount", ["app", "router"])
 @pytest.mark.asyncio
@@ -154,6 +191,7 @@ async def test_declared_procedures_for_app_and_router(
     backend, protocol, mount, app_factory, asgi_client, rsgi_client,
 ):
     config = _database_config(backend)
+    procedure_sql = _procedure_sql(backend)
     app = app_factory(db_config=config)
     router = Router()
 
@@ -176,7 +214,7 @@ async def test_declared_procedures_for_app_and_router(
             {"status": 1, "id": 1, "name": "alpha"},
             {"status": 1, "id": 2, "name": "beta"},
         ]
-    elif backend == "mysql":
+    elif backend in _MYSQL_BACKENDS:
         async def out_params(req, res, db):
             result = await db.call_procedure(
                 "flameo_test_calc", (5, None), out={"status": int}
@@ -224,7 +262,7 @@ async def test_declared_procedures_for_app_and_router(
         ]
 
     handlers = [("/out-params", out_params), ("/rows", rows)]
-    if backend == "oracle":
+    if backend in _ORACLE_BACKENDS:
         handlers.append(("/ref-cursor", cursor_rows))
     prefix = ""
     for path, handler in handlers:
@@ -239,21 +277,22 @@ async def test_declared_procedures_for_app_and_router(
     client = asgi_client if protocol == "asgi" else rsgi_client
     try:
         await app.init_db_pool()
-        await _run_procedure_sql(app, backend, _PROCEDURE_SQL[backend]["drop"])
-        await _run_procedure_sql(app, backend, _PROCEDURE_SQL[backend]["create"])
+        _assert_oracle_mode(backend)
+        await _run_procedure_sql(app, backend, procedure_sql["drop"])
+        await _run_procedure_sql(app, backend, procedure_sql["create"])
         response = await client(app, path=prefix + "/out-params")
         assert response["status"] == 200
         assert json.loads(response["body"]) == expected_out
         response = await client(app, path=prefix + "/rows")
         assert response["status"] == 200
         assert json.loads(response["body"]) == expected_rows
-        if backend == "oracle":
+        if backend in _ORACLE_BACKENDS:
             response = await client(app, path=prefix + "/ref-cursor")
             assert response["status"] == 200
             assert json.loads(response["body"]) == expected_rows
     finally:
         if app.DB_POOL is not None:
-            await _run_procedure_sql(app, backend, _PROCEDURE_SQL[backend]["drop"])
+            await _run_procedure_sql(app, backend, procedure_sql["drop"])
         await app.shutdown_db_pool()
 
 

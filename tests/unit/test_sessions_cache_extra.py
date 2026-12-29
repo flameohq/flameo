@@ -542,20 +542,72 @@ async def test_maybe_store_branches():
 
 
 @pytest.mark.asyncio
-async def test_maybe_store_ex_redis_for_remote():
+async def test_maybe_store_ex_redis_for_remote(monkeypatch):
     spec = EndpointCacheSpec(ttl=33.9)
     seen = {}
     class Remote:
-        async def set(self, key, payload, ex=None):
+        async def set(self, key, payload, ex=None, px=None):
             seen["ex"] = ex
+            seen["px"] = px
             return True
     class R:
         _sent = True
         _streamed = False
         _streaming = False
+    monkeypatch.setattr(ec.random, "randint", lambda low, high: 500)
     await ec._maybe_store(spec, Remote(), "k",
                           {"status": 200, "headers": [], "ct": "text/plain", "body": b"x"}, R())
-    assert seen["ex"] == spec.ex_redis == 33
+    assert seen["ex"] is None
+    assert seen["px"] == spec.ex_redis * 1000 + 500 == 33500
+
+
+@pytest.mark.asyncio
+async def test_maybe_store_expiry_jitter_bounds(monkeypatch):
+    spec = EndpointCacheSpec(ttl=10)
+    values = iter([0, 0, 1000, 1000])
+    calls = []
+
+    def fake_randint(low, high):
+        calls.append((low, high))
+        return next(values)
+
+    class MemoryRecorder(MemoryCacheStore):
+        def __init__(self):
+            super().__init__()
+            self.ex_values = []
+
+        async def set(self, key, value, ex=None, nx=False):
+            self.ex_values.append(ex)
+            return await super().set(key, value, ex=ex, nx=nx)
+
+    class RemoteRecorder:
+        def __init__(self):
+            self.px_values = []
+
+        async def set(self, key, payload, ex=None, px=None):
+            self.px_values.append(px)
+            return True
+
+    class R:
+        _sent = True
+        _streamed = False
+        _streaming = False
+
+    capture = {
+        "status": 200,
+        "headers": [],
+        "ct": "text/plain",
+        "body": b"x",
+    }
+    monkeypatch.setattr(ec.random, "randint", fake_randint)
+    memory = MemoryRecorder()
+    remote = RemoteRecorder()
+    for key in ("zero", "full"):
+        await ec._maybe_store(spec, memory, key, capture, R())
+        await ec._maybe_store(spec, remote, key, capture, R())
+    assert calls == [(0, 1000)] * 4
+    assert memory.ex_values == [10, 11]
+    assert remote.px_values == [10000, 11000]
 
 
 @pytest.mark.asyncio
@@ -666,7 +718,8 @@ def test_decode_session_verifies_signature_before_json_parse(monkeypatch):
     secret = "secret-key-0123456789"
     payload = b'{"ts":123,"data":{"x":1}}'
     payload_b64 = sess._b64url_encode(payload)
-    value = f"{payload_b64}.{sess._b64url_encode(b'\x00' * 32)}"
+    bad_signature = sess._b64url_encode(b"\x00" * 32)
+    value = f"{payload_b64}.{bad_signature}"
 
     called = []
 

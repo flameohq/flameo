@@ -60,6 +60,10 @@ def make_request(
     max_body=1024 * 1024,
     receive=None,
     trust_ip=(),
+    # These mechanics tests exercise how Host/X-Forwarded-* are parsed,
+    # so they default to the explicit "*"-opt-out. Policy tests (M1)
+    # pass trusted_hosts=() or concrete patterns instead.
+    trusted_hosts=("*",),
 ):
     raw_pairs = [
         (k.lower().encode("latin-1"), v.encode("latin-1"))
@@ -86,7 +90,7 @@ def make_request(
             "server": server,
             "client": client,
         }
-    return Request(scope, receive or _empty_receive, max_body, trust_ip)
+    return Request(scope, receive or _empty_receive, max_body, trust_ip, trusted_hosts)
 
 
 def request_with_body(body, content_type=None, **kwargs):
@@ -547,6 +551,126 @@ def test_request_url_parts_variants():
     bad_port = make_request(path="/x", headers={"Host": "h.example:not-a-port"})
     assert bad_port.hostname == "h.example"
     assert bad_port.url == "http://h.example/x"
+
+
+def test_request_hostname_fail_closed_without_trusted_hosts():
+    # M1: without trusted_hosts the Host header must not poison
+    # hostname/url -- they come from scope["server"] instead.
+    req = make_request(
+        path="/x",
+        trusted_hosts=(),
+        headers={"Host": "evil.com"},
+        server=("testserver", 80),
+    )
+    assert req.hostname == "testserver"
+    assert req.host == "testserver"
+    assert req.url == "http://testserver/x"
+
+    # With a matching policy the header wins again (incl. its port).
+    ok = make_request(
+        path="/x",
+        trusted_hosts=("example.com",),
+        headers={"Host": "example.com:8080"},
+    )
+    assert ok.hostname == "example.com"
+    assert ok.url == "http://example.com:8080/x"
+
+    # A disallowed Host falls back to the server address here; the app
+    # layer answers such requests with 400 (see
+    # test_security_hardening.test_trusted_hosts_rejects_disallowed_host).
+    denied = make_request(
+        path="/x",
+        trusted_hosts=("example.com",),
+        headers={"Host": "evil.com"},
+    )
+    assert denied.hostname == "testserver"
+    assert denied.url == "http://testserver/x"
+
+
+def test_host_allowed_matching_rules():
+    from flameo.cycles import _host_allowed
+
+    # fail closed by default
+    assert _host_allowed("example.com", ()) is False
+    assert _host_allowed("example.com", frozenset()) is False
+
+    # exact: case-insensitive, port-insensitive
+    exact = frozenset({"example.com"})
+    assert _host_allowed("example.com", exact)
+    assert _host_allowed("EXAMPLE.com", exact)
+    assert _host_allowed("example.com:8443", exact)
+    assert _host_allowed("sub.example.com", exact) is False
+    assert _host_allowed("notexample.com", exact) is False
+
+    # leading-dot wildcard covers apex + subdomains, nothing else
+    wild = frozenset({".example.com"})
+    assert _host_allowed("example.com", wild)
+    assert _host_allowed("api.example.com", wild)
+    assert _host_allowed("notexample.com", wild) is False
+    assert _host_allowed("example.com.evil.io", wild) is False
+
+    # authority-injection characters never validate
+    for bad in (
+        "evil.com@example.com",
+        "example.com/evil",
+        "example.com\\evil",
+        "example.com evil",
+        "example.com\r\nX-Injected: 1",
+        "",
+        " ",
+    ):
+        assert _host_allowed(bad, wild) is False
+
+    # "*" opts out of matching but still rejects injection characters
+    star = frozenset({"*"})
+    assert _host_allowed("anything.io", star)
+    assert _host_allowed("evil.com@example.com", star) is False
+
+    # IPv6 (bracketed form, with and without port)
+    v6 = frozenset({"[::1]"})
+    assert _host_allowed("[::1]:5000", v6)
+    assert _host_allowed("[::1]", v6)
+    assert _host_allowed("127.0.0.1", v6) is False
+
+
+def test_normalize_trusted_host_rules():
+    from flameo.cycles import _normalize_trusted_host
+
+    assert _normalize_trusted_host("Example.COM") == "example.com"
+    assert _normalize_trusted_host("*.Example.com") == ".example.com"
+    assert _normalize_trusted_host(".example.com") == ".example.com"
+    assert _normalize_trusted_host("example.com:8080") == "example.com"
+    assert _normalize_trusted_host("[::1]:8080") == "[::1]"
+    assert _normalize_trusted_host("::1") == "[::1]"
+    assert _normalize_trusted_host("*") == "*"
+    for bad in ("", "  ", "exa*mple.com", "foo bar", "bad:host:here", "..", "example.com."):
+        with pytest.raises(ValueError):
+            _normalize_trusted_host(bad)
+
+
+def test_request_host_rejected_gate():
+    # default: header ignored, never rejected (no 400)
+    assert make_request(
+        headers={"Host": "evil.com"}, trusted_hosts=()
+    )._host_rejected() is False
+
+    # configured policy: present-but-disallowed -> rejected
+    assert make_request(
+        headers={"Host": "evil.com"}, trusted_hosts=("example.com",)
+    )._host_rejected() is True
+    assert make_request(
+        headers={"Host": "example.com"}, trusted_hosts=("example.com",)
+    )._host_rejected() is False
+
+    # missing header always allowed (server fallback)
+    assert make_request(
+        headers={}, trusted_hosts=("example.com",)
+    )._host_rejected() is False
+
+    # explicit opt-out never rejects
+    assert make_request(
+        headers={"Host": "evil.com"}, trusted_hosts=("*",)
+    )._host_rejected() is False
 
 
 def test_request_metadata_helpers_and_negotiation():
@@ -1306,6 +1430,13 @@ async def test_response_send_body_cache_compression_and_errors(app_factory):
         await failing.send("x")
 
 
+async def test_response_text_alias(app_factory):
+    res, events = make_response(app_factory())
+    await res.text("plain")
+    assert response_body(events) == b"plain"
+    assert header_dict(events)[b"content-type"] == b"text/plain; charset=utf-8"
+
+
 async def test_response_send_file_and_download_small(app_factory, tmp_path, monkeypatch):
     app = app_factory()
     target = tmp_path / "hello.txt"
@@ -1516,6 +1647,159 @@ async def test_rsgi_send_file_and_download(app_factory, tmp_path, monkeypatch):
     await missing.download(str(tmp_path / "missing.txt"))
     assert missing._status == 404
     assert b"File not found" in missing._body
+
+
+# ---------------- M4: RSGI file size-range policy ----------------------
+# RSGI used to read the whole file into res._body regardless of size
+# (4 GB file = 4 GB RSS per request). It must mirror ASGI: < 64 KiB
+# buffered, larger files streamed through the response_stream transport.
+
+class _StubStreamTransport:
+    def __init__(self, status, headers):
+        self.status = status
+        self.headers = headers
+        self.chunks = []
+
+    async def send_bytes(self, chunk):
+        self.chunks.append(bytes(chunk))
+
+
+class _StubRsgiProto:
+    def __init__(self):
+        self.stream = None
+
+    def response_stream(self, status, headers):
+        self.stream = _StubStreamTransport(status, headers)
+        return self.stream
+
+
+async def test_rsgi_send_file_large_streams_not_buffered(
+    app_factory, tmp_path, monkeypatch,
+):
+    app = app_factory()
+    data = b"b" * 70_000
+    target = tmp_path / "big.bin"
+    target.write_bytes(data)
+    patch_safe_path(monkeypatch, target)
+
+    proto = _StubRsgiProto()
+    res = RSGIResponse(req=make_request(), proto=proto, app=app)
+    await res.sendFile(str(target))
+
+    assert res._streamed is True
+    assert res._body == b""  # the file never lands in RAM
+    assert res._transport is None  # dropped so granian finalises
+    assert proto.stream is not None
+    assert b"".join(proto.stream.chunks) == data
+    assert dict(res._hdr)["content-length"] == str(len(data))
+    assert res._streamed_size == len(data)
+
+
+async def test_rsgi_send_file_small_stays_buffered(
+    app_factory, tmp_path, monkeypatch,
+):
+    # < 64 KiB keeps the bounded buffered path (exact Content-Length,
+    # buffered gzip funnel in __rsgi__, works without a transport).
+    app = app_factory()
+    data = b"hello small file"
+    target = tmp_path / "small.txt"
+    target.write_bytes(data)
+    patch_safe_path(monkeypatch, target)
+
+    proto = _StubRsgiProto()
+    res = RSGIResponse(req=make_request(), proto=proto, app=app)
+    await res.sendFile(str(target))
+
+    assert res._streamed is False
+    assert res._body == data
+    assert proto.stream is None
+    assert dict(res._hdr)["content-length"] == str(len(data))
+
+
+async def test_rsgi_send_file_head_request_never_reads_body(
+    app_factory, tmp_path, monkeypatch,
+):
+    app = app_factory()
+    data = b"c" * 70_000
+    target = tmp_path / "head.bin"
+    target.write_bytes(data)
+    patch_safe_path(monkeypatch, target)
+
+    proto = _StubRsgiProto()
+    res = RSGIResponse(req=make_request(method="HEAD"), proto=proto, app=app)
+    await res.sendFile(str(target))
+
+    assert res._streamed is False
+    assert res._body == b""
+    assert proto.stream is None
+    assert dict(res._hdr)["content-length"] == str(len(data))
+
+
+async def test_rsgi_send_file_large_compressed_streams(
+    app_factory, tmp_path, monkeypatch,
+):
+    # Parity with the ASGI streaming funnel: gzip wins per-chunk while
+    # streaming — no Content-Length (only known at the end), no full-file
+    # buffer, complete gzip stream on the wire.
+    app = app_factory()
+    app.use_compression(min_size=1)
+    data = b"abcdef" * 20000
+    target = tmp_path / "large.txt"
+    target.write_bytes(data)
+    patch_safe_path(monkeypatch, target)
+
+    proto = _StubRsgiProto()
+    req = make_request(headers={"Accept-Encoding": "gzip"})
+    res = RSGIResponse(req=req, proto=proto, app=app)
+    await res.sendFile(str(target), chunk_size=4096)
+
+    headers = dict(res._hdr)
+    assert res._streamed is True
+    assert res._body == b""
+    assert headers["content-encoding"] == "gzip"
+    assert "content-length" not in headers
+    wire = b"".join(proto.stream.chunks)
+    assert zlib.decompress(wire, 16 + zlib.MAX_WBITS) == data
+
+
+async def test_rsgi_send_file_large_without_proto_falls_back_buffered(
+    app_factory, tmp_path, monkeypatch,
+):
+    # Synthesis/test contexts with no RSGI transport keep the old
+    # buffered behaviour instead of failing.
+    app = app_factory()
+    data = b"d" * 70_000
+    target = tmp_path / "nopoto.bin"
+    target.write_bytes(data)
+    patch_safe_path(monkeypatch, target)
+
+    res = RSGIResponse(app=app)  # proto=None
+    await res.sendFile(str(target))
+
+    assert res._streamed is False
+    assert res._body == data
+
+
+async def test_rsgi_static_large_file_streams_end_to_end(
+    app_factory, rsgi_client, tmp_path,
+):
+    # Full __rsgi__ path: a > 64 KiB static file arrives through the
+    # response_stream transport (conftest RSGIReceive), not as a
+    # buffered response_bytes blob.
+    app = app_factory()
+    root = tmp_path / "public"
+    root.mkdir()
+    data = b"s" * 70_000
+    (root / "big.bin").write_bytes(data)
+    app.use_static("/assets", str(root))
+
+    result = await rsgi_client(app, path="/assets/big.bin")
+
+    assert result["stream"] is not None
+    assert result["stream"].status == 200
+    assert b"".join(result["stream"].chunks) == data
+    stream_headers = dict(result["stream"].headers)
+    assert stream_headers["content-length"] == str(len(data))
 
 
 def test_rsgi_response_lazy_status_and_finish(app_factory, fake_task_broker):

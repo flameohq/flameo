@@ -2,6 +2,7 @@ name: Tests
 
 on:
   workflow_dispatch:
+  workflow_call:
 
 jobs:
   test:
@@ -53,7 +54,40 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 20
-      oracle:
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: flameo_test_password
+          MARIADB_DATABASE: flameo_test
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd "mariadb-admin ping -h 127.0.0.1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 20
+      rabbitmq:
+        image: rabbitmq:3
+        env:
+          RABBITMQ_DEFAULT_USER: flameo_test
+          RABBITMQ_DEFAULT_PASS: flameo_test_password
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      oracle-thin:
         image: gvenzl/oracle-free:slim
         env:
           ORACLE_PASSWORD: flameo_test_password
@@ -70,7 +104,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - run: python -m pip install --upgrade pip
-      - run: python -m pip install -e ".[test]" asyncpg "asyncmy>=0.2" cryptography oracledb "pymongo>=4.17"
+      - run: python -m pip install -e ".[test]" asyncpg "asyncmy>=0.2" cryptography oracledb "pymongo>=4.17" "redis[hiredis]>=5"
       - name: Start MongoDB replica set
         run: |
           docker run -d --name flameo-mongo -p 27017:27017 mongo:7 --replSet rs0 --bind_ip_all
@@ -82,36 +116,36 @@ jobs:
           done
           docker exec flameo-mongo mongosh --quiet --eval \
             'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27017"}]})'
-      - name: Wait for Oracle to accept connections
+      - name: Wait for Oracle Thin mode to accept connections
         env:
-          FLAMEO_TEST_ORACLE_HOST: 127.0.0.1
-          FLAMEO_TEST_ORACLE_PORT: "1521"
-          FLAMEO_TEST_ORACLE_USER: system
-          FLAMEO_TEST_ORACLE_PASSWORD: flameo_test_password
-          FLAMEO_TEST_ORACLE_DATABASE: FREEPDB1
+          FLAMEO_TEST_ORACLE_THIN_HOST: 127.0.0.1
+          FLAMEO_TEST_ORACLE_THIN_PORT: "1521"
+          FLAMEO_TEST_ORACLE_THIN_USER: system
+          FLAMEO_TEST_ORACLE_THIN_PASSWORD: flameo_test_password
+          FLAMEO_TEST_ORACLE_THIN_DATABASE: FREEPDB1
         run: |
           python - <<'PY'
           import os, time, oracledb
           dsn = oracledb.makedsn(
-              os.environ["FLAMEO_TEST_ORACLE_HOST"],
-              os.environ["FLAMEO_TEST_ORACLE_PORT"],
-              service_name=os.environ["FLAMEO_TEST_ORACLE_DATABASE"],
+              os.environ["FLAMEO_TEST_ORACLE_THIN_HOST"],
+              os.environ["FLAMEO_TEST_ORACLE_THIN_PORT"],
+              service_name=os.environ["FLAMEO_TEST_ORACLE_THIN_DATABASE"],
           )
           for attempt in range(60):
               try:
                   conn = oracledb.connect(
-                      user=os.environ["FLAMEO_TEST_ORACLE_USER"],
-                      password=os.environ["FLAMEO_TEST_ORACLE_PASSWORD"],
+                      user=os.environ["FLAMEO_TEST_ORACLE_THIN_USER"],
+                      password=os.environ["FLAMEO_TEST_ORACLE_THIN_PASSWORD"],
                       dsn=dsn,
                   )
                   conn.close()
-                  print("Oracle is ready")
+                  print("Oracle Thin mode is ready")
                   break
               except Exception as exc:
-                  print(f"waiting for Oracle ({attempt + 1}/60): {exc}")
+                  print(f"waiting for Oracle Thin mode ({attempt + 1}/60): {exc}")
                   time.sleep(5)
           else:
-              raise SystemExit("Oracle did not become ready within 5 minutes")
+              raise SystemExit("Oracle Thin mode did not become ready within 5 minutes")
           PY
       - env:
           FLAMEO_TEST_POSTGRESQL_HOST: 127.0.0.1
@@ -124,11 +158,95 @@ jobs:
           FLAMEO_TEST_MYSQL_USER: root
           FLAMEO_TEST_MYSQL_PASSWORD: flameo_test_password
           FLAMEO_TEST_MYSQL_DATABASE: flameo_test
-          FLAMEO_TEST_ORACLE_HOST: 127.0.0.1
-          FLAMEO_TEST_ORACLE_PORT: "1521"
-          FLAMEO_TEST_ORACLE_USER: system
-          FLAMEO_TEST_ORACLE_PASSWORD: flameo_test_password
-          FLAMEO_TEST_ORACLE_DATABASE: FREEPDB1
+          FLAMEO_TEST_MARIADB_HOST: 127.0.0.1
+          FLAMEO_TEST_MARIADB_PORT: "3307"
+          FLAMEO_TEST_MARIADB_USER: root
+          FLAMEO_TEST_MARIADB_PASSWORD: flameo_test_password
+          FLAMEO_TEST_MARIADB_DATABASE: flameo_test
+          FLAMEO_TEST_ORACLE_THIN_HOST: 127.0.0.1
+          FLAMEO_TEST_ORACLE_THIN_PORT: "1521"
+          FLAMEO_TEST_ORACLE_THIN_USER: system
+          FLAMEO_TEST_ORACLE_THIN_PASSWORD: flameo_test_password
+          FLAMEO_TEST_ORACLE_THIN_DATABASE: FREEPDB1
           FLAMEO_TEST_MONGODB_URI: mongodb://127.0.0.1:27017/?replicaSet=rs0
           FLAMEO_TEST_MONGODB_DB: flameo_test
-        run: python -m pytest tests/integration/test_database_services.py tests/integration/test_mongo_services.py -m integration -v
+          FLAMEO_RABBITMQ_URL: amqp://flameo_test:flameo_test_password@127.0.0.1:5672/
+          FLAMEO_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+        run: python -m pytest tests/integration/test_database_services.py tests/integration/test_mongo_services.py tests/integration/test_workers_rabbitmq.py tests/integration/test_cache_services.py -m integration -v
+
+  oracle-thick-integration:
+    runs-on: ubuntu-latest
+    services:
+      oracle-thick:
+        image: gvenzl/oracle-xe:11-slim
+        env:
+          ORACLE_PASSWORD: flameo_test_password
+        ports:
+          - 1521:1521
+        options: --shm-size=1g
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -e ".[test]" oracledb
+      - name: Install Oracle Instant Client 19 for Thick mode
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libaio1t64 unzip || sudo apt-get install -y libaio1 unzip
+          if [ -f /usr/lib/x86_64-linux-gnu/libaio.so.1t64 ] && [ ! -e /usr/lib/x86_64-linux-gnu/libaio.so.1 ]; then
+            sudo ln -s /usr/lib/x86_64-linux-gnu/libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1
+          fi
+          mkdir -p "$HOME/oracle"
+          curl -fsSL -o "$RUNNER_TEMP/instantclient.zip" \
+            "https://download.oracle.com/otn_software/linux/instantclient/1933000/instantclient-basiclite-linux.x64-19.33.0.0.0dbru.zip"
+          unzip -q "$RUNNER_TEMP/instantclient.zip" -d "$HOME/oracle"
+          echo "FLAMEO_TEST_ORACLE_THICK_LIB_DIR=$HOME/oracle/instantclient_19_33" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$HOME/oracle/instantclient_19_33${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+      - name: Wait for Oracle 11g XE Thick mode to accept connections
+        env:
+          FLAMEO_TEST_ORACLE_THICK_HOST: 127.0.0.1
+          FLAMEO_TEST_ORACLE_THICK_PORT: "1521"
+          FLAMEO_TEST_ORACLE_THICK_USER: system
+          FLAMEO_TEST_ORACLE_THICK_PASSWORD: flameo_test_password
+          FLAMEO_TEST_ORACLE_THICK_DATABASE: XE
+        run: |
+          python - <<'PY'
+          import os, time, oracledb
+          oracledb.init_oracle_client(
+              lib_dir=os.environ["FLAMEO_TEST_ORACLE_THICK_LIB_DIR"]
+          )
+          dsn = oracledb.makedsn(
+              os.environ["FLAMEO_TEST_ORACLE_THICK_HOST"],
+              os.environ["FLAMEO_TEST_ORACLE_THICK_PORT"],
+              service_name=os.environ["FLAMEO_TEST_ORACLE_THICK_DATABASE"],
+          )
+          for attempt in range(60):
+              try:
+                  conn = oracledb.connect(
+                      user=os.environ["FLAMEO_TEST_ORACLE_THICK_USER"],
+                      password=os.environ["FLAMEO_TEST_ORACLE_THICK_PASSWORD"],
+                      dsn=dsn,
+                  )
+                  conn.close()
+                  print("Oracle Thick mode is ready")
+                  break
+              except Exception as exc:
+                  print(f"waiting for Oracle Thick mode ({attempt + 1}/60): {exc}")
+                  time.sleep(5)
+          else:
+              raise SystemExit("Oracle Thick mode did not become ready within 5 minutes")
+          PY
+      - env:
+          FLAMEO_TEST_ORACLE_THICK_HOST: 127.0.0.1
+          FLAMEO_TEST_ORACLE_THICK_PORT: "1521"
+          FLAMEO_TEST_ORACLE_THICK_USER: system
+          FLAMEO_TEST_ORACLE_THICK_PASSWORD: flameo_test_password
+          FLAMEO_TEST_ORACLE_THICK_DATABASE: XE
+        run: python -m pytest tests/integration/test_database_services.py -m integration -k oracle_thick -v

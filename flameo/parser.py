@@ -11,6 +11,13 @@ from typing import Any, AsyncIterator, Dict, List, Tuple
 # the cost of an empty directory at startup.
 TEMP_DIR = Path("temp")
 UPLOAD_MEMORY_LIMIT = 1024 * 1024
+# M2: bound the number of parts a single multipart body may contain.
+# Wire bytes are already capped by max_body_size, but object-per-part
+# overhead (File/_UploadSink/str + dict/list nodes, plus one spill file
+# per over-limit file part) turns a 10 MiB body of tiny parts into
+# 100+ MiB of Python heap. Counting every boundary-delimited part
+# before any allocation keeps amplification proportional to this cap.
+MAX_MULTIPART_PARTS = 1000
 _UPLOAD_TAIL = 2
 
 
@@ -253,10 +260,18 @@ async def parse_multipart_body_streaming(content_type, body_iter):
 
     Returns ``(fields, files, temp_paths)``. ``temp_paths`` lists every
     spill-file the parser created.
+
+    If parsing fails mid-stream (413, client disconnect, cancellation,
+    disk error), every spill created so far is unlinked before the
+    error propagates -- the caller never receives ``temp_paths`` on
+    that path, so the parser owns cleanup there.
     """
 
     # Lazy import: avoids a circular import at module load time.
     from .flameo import File
+    # Same circularity story as File: cycles imports this module at load
+    # time, so the 413 exception is imported only when actually raised.
+    from .cycles import TooManyPartsError
 
     boundary_match = RequestParser._BOUNDARY_RE.search(content_type or "")
     if not boundary_match:
@@ -366,92 +381,126 @@ async def parse_multipart_body_streaming(content_type, body_iter):
             if chunk:
                 pending.extend(chunk)
 
-    while True:
-        cut, kind = await _find_delim()
-        if cut < 0:
-            break
-        if kind == "delim_end":
-            pending.clear()
-            try:
-                while True:
-                    await body_iter.__anext__()
-            except StopAsyncIteration:
-                pass
-            break
-
-        # Consume the boundary line itself: everything up to and
-        # including the LF past ``delim``.
-        eol = pending.find(b"\n", cut)
-        if eol == -1:
-            try:
-                chunk = await body_iter.__anext__()
-            except StopAsyncIteration:
+    active_sink = None
+    part_count = 0
+    try:
+        while True:
+            cut, kind = await _find_delim()
+            if cut < 0:
                 break
-            if chunk:
-                pending.extend(chunk)
-            continue
-        del pending[: eol + 1]
-
-        try:
-            header_block = await _read_headers_after_boundary()
-        except ValueError:
-            break
-        headers = _parse_part_headers(header_block)
-        disp = headers.get("content-disposition", "")
-        part_ct = headers.get("content-type", "application/octet-stream")
-
-        name_m = RequestParser._DISP_NAME_RE.search(disp)
-        if not name_m:
-            # Malformed part -- skip its body. Drop everything up to
-            # the next boundary; the outer loop will see it next.
-            cut2, kind2 = await _find_delim()
-            if cut2 >= 0:
-                del pending[:cut2]
-            else:
+            if kind == "delim_end":
                 pending.clear()
-            continue
-        field_name = name_m.group(1)
-
-        filename_m = RequestParser._DISP_FILENAME_RE.search(disp)
-        is_file_part = filename_m is not None and filename_m.group(1) != ""
-
-        if is_file_part:
-            fname = _safe_upload_filename(filename_m.group(1))
-            sink = _UploadSink(fname, part_ct, field_name)
-            kind2 = await _stream_file_body(sink)
-            if not kind2:
-                await sink.abort()
+                try:
+                    while True:
+                        await body_iter.__anext__()
+                except StopAsyncIteration:
+                    pass
                 break
-            temp_path, content, size = await sink.finalize()
-            if temp_path is not None:
-                temp_paths.append(temp_path)
-            files_lists.setdefault(field_name, []).append(
-                File(
-                    file_content=content,
-                    temp_path=temp_path,
-                    filename=fname,
-                    content_type=part_ct,
-                    field_name=field_name,
-                    size=size,
-                )
-            )
-        else:
-            body = bytearray()
-            while True:
-                cut2, kind2 = await _find_delim()
-                if cut2 < 0:
-                    body.extend(pending)
-                    pending.clear()
+
+            # M2: count every boundary-delimited part -- malformed and
+            # skipped ones included -- BEFORE allocating a sink/field so
+            # junk-part floods consume the budget too and object
+            # amplification stays bounded by MAX_MULTIPART_PARTS. The
+            # raise happens inside this try, so the BaseException handler
+            # below aborts the active sink and unlinks every prior spill.
+            part_count += 1
+            if part_count > MAX_MULTIPART_PARTS:
+                raise TooManyPartsError(MAX_MULTIPART_PARTS)
+
+            # Consume the boundary line itself: everything up to and
+            # including the LF past ``delim``.
+            eol = pending.find(b"\n", cut)
+            if eol == -1:
+                try:
+                    chunk = await body_iter.__anext__()
+                except StopAsyncIteration:
                     break
-                body.extend(pending[:cut2])
-                # Consume bytes BEFORE the boundary but NOT the boundary
-                # line itself -- the outer loop expects to see the
-                # boundary intact on its next iteration.
-                del pending[:cut2]
+                if chunk:
+                    pending.extend(chunk)
+                continue
+            del pending[: eol + 1]
+
+            try:
+                header_block = await _read_headers_after_boundary()
+            except ValueError:
                 break
-            fields_lists.setdefault(field_name, []).append(
-                _decode_field(bytes(body).rstrip(b"\r\n"))
-            )
+            headers = _parse_part_headers(header_block)
+            disp = headers.get("content-disposition", "")
+            part_ct = headers.get("content-type", "application/octet-stream")
+
+            name_m = RequestParser._DISP_NAME_RE.search(disp)
+            if not name_m:
+                # Malformed part -- skip its body. Drop everything up to
+                # the next boundary; the outer loop will see it next.
+                cut2, kind2 = await _find_delim()
+                if cut2 >= 0:
+                    del pending[:cut2]
+                else:
+                    pending.clear()
+                continue
+            field_name = name_m.group(1)
+
+            filename_m = RequestParser._DISP_FILENAME_RE.search(disp)
+            is_file_part = filename_m is not None and filename_m.group(1) != ""
+
+            if is_file_part:
+                fname = _safe_upload_filename(filename_m.group(1))
+                sink = _UploadSink(fname, part_ct, field_name)
+                active_sink = sink
+                kind2 = await _stream_file_body(sink)
+                if not kind2:
+                    await sink.abort()
+                    active_sink = None
+                    break
+                temp_path, content, size = await sink.finalize()
+                if temp_path is not None:
+                    temp_paths.append(temp_path)
+                active_sink = None
+                files_lists.setdefault(field_name, []).append(
+                    File(
+                        file_content=content,
+                        temp_path=temp_path,
+                        filename=fname,
+                        content_type=part_ct,
+                        field_name=field_name,
+                        size=size,
+                    )
+                )
+            else:
+                body = bytearray()
+                while True:
+                    cut2, kind2 = await _find_delim()
+                    if cut2 < 0:
+                        body.extend(pending)
+                        pending.clear()
+                        break
+                    body.extend(pending[:cut2])
+                    # Consume bytes BEFORE the boundary but NOT the boundary
+                    # line itself -- the outer loop expects to see the
+                    # boundary intact on its next iteration.
+                    del pending[:cut2]
+                    break
+                fields_lists.setdefault(field_name, []).append(
+                    _decode_field(bytes(body).rstrip(b"\r\n"))
+                )
+    except BaseException:
+        # Mid-parse failure (413 PayloadTooLargeError, client disconnect,
+        # cancellation, disk error): the function never reaches its
+        # ``return``, so ``temp_paths`` would never reach the caller and
+        # nothing else would ever unlink these spills. Abort the in-flight
+        # part and remove every spill already on disk, then re-raise so
+        # the request lifecycle still sees the original error. The
+        # background sweeper stays as a safety net, not the mechanism.
+        if active_sink is not None:
+            try:
+                await active_sink.abort()
+            except BaseException:
+                pass
+        try:
+            await cleanup_request_temp_files(temp_paths)
+        except BaseException:
+            pass
+        raise
 
     fields = {k: (v[0] if len(v) == 1 else v) for k, v in fields_lists.items()}
     files = {k: (v[0] if len(v) == 1 else v) for k, v in files_lists.items()}
@@ -518,6 +567,13 @@ class RequestParser:
         delim = b"--" + boundary_txt
         chunks = body.split(delim)
 
+        # M2 mirror of the streaming cap: bound the number of part
+        # segments before any File/str/dict allocation happens below.
+        # (Preamble and closing chunks are skipped by the filters inside
+        # the loop, so only real part segments reach this counter.)
+        from .cycles import TooManyPartsError
+        part_count = 0
+
         fields_lists: Dict[str, List[str]] = defaultdict(list)
         files_lists: Dict[str, List[Any]] = defaultdict(list)
 
@@ -527,6 +583,9 @@ class RequestParser:
                 continue
             if raw.startswith(b"--"):
                 continue
+            part_count += 1
+            if part_count > MAX_MULTIPART_PARTS:
+                raise TooManyPartsError(MAX_MULTIPART_PARTS)
 
             sep = b"\r\n\r\n"
             if sep not in raw:

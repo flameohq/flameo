@@ -70,6 +70,7 @@ def test_startproject_default_creates_expected_files(tmp_path, capsys):
         ("sqlite", "DBType.SQLite", "DB_PATH=app.db"),
         ("postgresql", "DBType.PostgreSQL", "DB_PORT=5432"),
         ("mysql", "DBType.MySQL", "DB_PORT=3306"),
+        ("mariadb", "DBType.MariaDB", "DB_PORT=3306"),
         ("oracle", "DBType.Oracle", "DB_PORT=1521"),
         ("mongodb", "DBType.MongoDB", "MONGO_URI="),
     ],
@@ -85,6 +86,41 @@ def test_startproject_database_options(tmp_path, database, enum_name, env_key):
     assert "db_config=db_config" in app_source
     assert env_key in env_source
     _compile_file(project / "app.py")
+
+
+def test_startproject_mariadb_uses_mysql_extra(tmp_path):
+    project = _make_project(
+        tmp_path, "mariadb_app", extra=["--database", "mariadb"]
+    )
+    app_source = (project / "app.py").read_text(encoding="utf-8")
+    env_source = (project / ".env").read_text(encoding="utf-8")
+    readme_source = (project / "README.md").read_text(encoding="utf-8")
+    assert "DBType.MariaDB" in app_source
+    assert "DBType.MySQL" not in app_source
+    assert "DB_PORT=3306" in env_source
+    assert 'pip install "flameo[mysql]"' in readme_source
+    assert "- Database: MariaDB" in readme_source
+    _compile_file(project / "app.py")
+
+
+def test_startproject_mariadb_install_requirement():
+    assert (
+        scaffold.build_install_requirement("mariadb", "none", False)
+        == "flameo[mysql]"
+    )
+
+
+def test_startproject_interactive_mariadb_selection(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_is_tty", lambda: True)
+    answers = iter(["y", "4", "n", "n", "n"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+
+    assert cli.main(["startproject", "mariadb_wizard", "--directory", str(tmp_path)]) == 0
+    app_source = (tmp_path / "mariadb_wizard" / "app.py").read_text(encoding="utf-8")
+    assert "DBType.MariaDB" in app_source
+    output = capsys.readouterr().out
+    assert "4) MariaDB" in output
+    _compile_file(tmp_path / "mariadb_wizard" / "app.py")
 
 
 @pytest.mark.parametrize(

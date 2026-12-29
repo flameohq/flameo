@@ -135,7 +135,7 @@ def build_environment(directory: str, filters=None):
 
     try:
         from jinja2 import (
-            Environment, FileSystemLoader, TemplateNotFound, select_autoescape,
+            Environment, FileSystemLoader, TemplateNotFound,
         )
     except ImportError as e:
         raise ImportError(
@@ -189,7 +189,13 @@ def build_environment(directory: str, filters=None):
     enable_async = any(is_async_callable(fn) for _, fn in pairs)
     env = Environment(
         loader=_ContainedFileSystemLoader(canonical_roots),
-        autoescape=select_autoescape(["html", "xml"]),
+        # M5: Django-style fail-closed autoescaping. The old
+        # ``select_autoescape(["html", "xml"])`` left ``.htm`` (Jinja's
+        # own default includes it) and every unknown extension
+        # (``default=False``) silently unescaped -> XSS on those
+        # templates. Escape everything unless the developer opts out
+        # explicitly with ``|safe`` or ``{% autoescape off %}``.
+        autoescape=True,
         enable_async=enable_async,
     )
     for name, fn in pairs:

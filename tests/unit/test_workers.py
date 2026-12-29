@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 import sys
 import time
@@ -14,10 +15,12 @@ from flameo.workers import (
     resolve_task,
     retry_delay,
     serialize_envelope,
+    sign_envelope,
     task_identity,
     task_meta,
     validate_event,
     validate_task_call,
+    verify_envelope,
 )
 
 
@@ -229,6 +232,56 @@ def test_task_failure_writes_to_log_file(tmp_path, monkeypatch):
         assert "module:task" in text
         assert "attempt=3" in text
         assert "RuntimeError: boom" in text
+    finally:
+        log.stop()
+
+
+def test_task_failure_log_sanitizes_hostile_payload_and_exc(tmp_path, monkeypatch):
+    # M7: broker-controlled payload fields (id/event/task) and handler
+    # exception text must not forge log lines or carry ANSI escapes
+    # into the file. The hostile values survive as visible escapes.
+    from flameo.logger import FlameoLogger
+
+    log = FlameoLogger(log_dir=str(tmp_path / "logs"))
+    monkeypatch.setattr(workers, "logger", log)
+    try:
+        workers.log_task_failure(
+            {
+                "id": "task-1\r\n2026-01-01 00:00:00 [INFO] flameo.fake - ok",
+                "event": "evt\x1b[31m",
+                "task": "mod:fn\nFORGED",
+            },
+            attempts=1,
+            worker_id="1:abc",
+            exc=ValueError("bad input\r\n[ERROR] forged\x1b[0m"),
+            exhausted=False,
+        )
+        log.flush()
+
+        deadline = time.time() + 5
+        files = []
+        text = ""
+        while time.time() < deadline:
+            files = list((tmp_path / "logs").glob("*.log"))
+            if files:
+                text = files[0].read_text(encoding="utf-8")
+                if "background task failed" in text:
+                    break
+            time.sleep(0.02)
+
+        assert files
+        assert "background task failed" in text
+        # No raw control bytes reached the file.
+        assert "\r" not in text
+        assert "\x1b" not in text
+        # The forged INFO line exists only as an escaped continuation.
+        assert "\n2026-01-01 00:00:00 [INFO] flameo.fake" not in text
+        assert r"\r\n2026-01-01 00:00:00 [INFO] flameo.fake" in text
+        assert r"\nFORGED" in text
+        assert r"\x1b[31m" in text
+        assert r"\x1b[0m" in text
+        # One physical line: the record itself, nothing after it.
+        assert len(text.splitlines()) == 1
     finally:
         log.stop()
 
@@ -587,5 +640,211 @@ async def test_sqlite_worker_logs_and_retries_failures(tmp_path, monkeypatch):
         conn.close()
         assert row == ("failed", 2)
         assert attempts == ["task-1", "task-1"]
+    finally:
+        await broker.close()
+
+
+# ---------------- M6: broker trust boundary ---------------------------
+# Queue writers control message bodies AND the x-flameo-attempts AMQP
+# header. Signed envelopes (task_key=...) plus a header range check keep
+# the broker from being an implicit trust boundary.
+
+_SIGN_KEY = b"unit-test-key-0123456789"
+
+
+def test_envelope_sign_and_verify_roundtrip():
+    envelope = _envelope()
+    sig = sign_envelope(envelope, _SIGN_KEY)
+    assert len(sig) == 64 and all(c in "0123456789abcdef" for c in sig)
+
+    signed = dict(envelope, sig=sig)
+    assert verify_envelope(signed, _SIGN_KEY) is True
+    # str keys normalize to bytes
+    assert verify_envelope(signed, _SIGN_KEY.decode()) is True
+    # wrong key / tampered args / missing sig / malformed input
+    assert verify_envelope(signed, b"another-key-0123456789") is False
+    assert verify_envelope(dict(signed, args=[999]), _SIGN_KEY) is False
+    assert verify_envelope(dict(envelope), _SIGN_KEY) is False
+    assert verify_envelope(None, _SIGN_KEY) is False
+    assert verify_envelope({"sig": 123}, _SIGN_KEY) is False
+    # signing is deterministic for the same content
+    assert sign_envelope(envelope, _SIGN_KEY) == sig
+
+
+class _ConsumeMessage:
+    def __init__(self, body, headers=None):
+        self.body = body
+        self.headers = headers or {}
+        self.acked = False
+        self.nacked = None
+
+    async def ack(self):
+        self.acked = True
+
+    async def nack(self, requeue=False):
+        self.nacked = requeue
+
+
+def _make_consume_broker(max_attempts=3):
+    broker = RabbitMQBroker(
+        url="amqp://guest:guest@localhost/",
+        durable=True,
+        max_attempts=max_attempts,
+        queue_prefix="myapp.tasks",
+    )
+    # start_consumers() normally creates this; _consume needs it.
+    broker._semaphore = asyncio.Semaphore(1)
+    return broker
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attempts", [0, -5, 99])
+async def test_rabbitmq_consume_drops_out_of_range_attempts(attempts):
+    # M6: honest publishers only ever send 1..max_attempts, so anything
+    # else is forged. Dropping (requeue=False) also keeps failure
+    # routing off the undeclared retry queue for attempts=0, which
+    # used to nack(requeue=True) in a hot loop.
+    broker = _make_consume_broker(max_attempts=3)
+    handled = []
+
+    async def handler(payload):
+        handled.append(payload)
+
+    message = _ConsumeMessage(
+        json.dumps(_envelope()).encode(),
+        headers={"x-flameo-attempts": attempts},
+    )
+    await broker._consume(message, handler, task_timeout=5)
+    assert message.nacked is False
+    assert message.acked is False
+    assert handled == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attempts", [1, 3])
+async def test_rabbitmq_consume_accepts_in_range_attempts(attempts):
+    broker = _make_consume_broker(max_attempts=3)
+    handled = []
+
+    async def handler(payload):
+        handled.append(payload["id"])
+
+    message = _ConsumeMessage(
+        json.dumps(_envelope()).encode(),
+        headers={"x-flameo-attempts": attempts},
+    )
+    await broker._consume(message, handler, task_timeout=5)
+    assert handled == ["task-1"]
+    assert message.acked is True
+    assert message.nacked is None
+
+
+@pytest.mark.asyncio
+async def test_rabbitmq_consume_drops_invalid_signature():
+    broker = _make_consume_broker()
+    handled = []
+
+    async def handler(payload):
+        handled.append(payload["id"])
+
+    verify = lambda p: verify_envelope(p, _SIGN_KEY)  # noqa: E731
+    base = _envelope()
+    signed = dict(base, sig=sign_envelope(base, _SIGN_KEY))
+
+    # valid signature → executes
+    message = _ConsumeMessage(
+        json.dumps(signed).encode(), headers={"x-flameo-attempts": 1},
+    )
+    await broker._consume(message, handler, 5, verify=verify)
+    assert handled == ["task-1"]
+    assert message.acked is True
+
+    # tampered args → dropped
+    message = _ConsumeMessage(
+        json.dumps(dict(signed, args=[999])).encode(),
+        headers={"x-flameo-attempts": 1},
+    )
+    await broker._consume(message, handler, 5, verify=verify)
+    assert handled == ["task-1"]
+    assert message.nacked is False
+
+    # unsigned → dropped
+    message = _ConsumeMessage(
+        json.dumps(_envelope()).encode(), headers={"x-flameo-attempts": 1},
+    )
+    await broker._consume(message, handler, 5, verify=verify)
+    assert handled == ["task-1"]
+    assert message.nacked is False
+
+    # no verifier configured (no task_key) → legacy behaviour, runs
+    message = _ConsumeMessage(
+        json.dumps(_envelope()).encode(), headers={"x-flameo-attempts": 1},
+    )
+    await broker._consume(message, handler, 5, verify=None)
+    assert handled == ["task-1", "task-1"]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_worker_drops_invalid_signature(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    broker = SQLiteBroker()
+    await broker.start()
+    handled = []
+
+    async def handler(payload):
+        handled.append(payload["id"])
+
+    try:
+        base = _envelope()
+        signed = dict(base, sig=sign_envelope(base, _SIGN_KEY))
+        await broker.publish(
+            DEFAULT_TASK_EVENT, "task-1", "m:f", serialize_envelope(signed),
+        )
+        # Verify with the WRONG key → the row must be marked failed and
+        # the handler must never run.
+        await broker.start_consumers(
+            (DEFAULT_TASK_EVENT,), handler, concurrency=1, task_timeout=5,
+            verify=lambda p: verify_envelope(p, b"wrong-key-0123456789"),
+        )
+        row = None
+        for _ in range(150):
+            conn = sqlite3.connect(tmp_path / workers.DEFAULT_SQLITE_FILENAME)
+            row = conn.execute(
+                "SELECT status FROM flameo_background_tasks WHERE id='task-1'"
+            ).fetchone()
+            conn.close()
+            if row == ("failed",):
+                break
+            await asyncio.sleep(0.02)
+        assert row == ("failed",)
+        assert handled == []
+    finally:
+        await broker.close()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_worker_runs_valid_signature(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    broker = SQLiteBroker()
+    await broker.start()
+    handled = []
+    done = asyncio.Event()
+
+    async def handler(payload):
+        handled.append(payload["id"])
+        done.set()
+
+    try:
+        base = _envelope()
+        signed = dict(base, sig=sign_envelope(base, _SIGN_KEY))
+        await broker.publish(
+            DEFAULT_TASK_EVENT, "task-1", "m:f", serialize_envelope(signed),
+        )
+        await broker.start_consumers(
+            (DEFAULT_TASK_EVENT,), handler, concurrency=1, task_timeout=5,
+            verify=lambda p: verify_envelope(p, _SIGN_KEY),
+        )
+        await asyncio.wait_for(done.wait(), timeout=2)
+        assert handled == ["task-1"]
     finally:
         await broker.close()
