@@ -5,6 +5,15 @@ from types import SimpleNamespace
 import pytest
 
 from flameo import Flameo
+from flameo.flameo import loop as _historical_loop
+
+
+def _historical_loop_factory():
+    return _historical_loop
+
+
+def pytest_asyncio_loop_factories(config, item):
+    return {"historical": _historical_loop_factory}
 
 
 class FakeTaskBroker:

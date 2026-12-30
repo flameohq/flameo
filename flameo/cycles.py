@@ -743,6 +743,14 @@ class ConverterRegistry:
 
 _CONVERTER_RX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+if sys.platform == "win32":
+    loop = asyncio.ProactorEventLoop()
+    asyncio.set_event_loop(loop)
+else:
+    import uvloop
+    loop = uvloop.new_event_loop()
+    asyncio.set_event_loop(loop)
+
 def _decode_header_name(v: Any) -> str:
     if isinstance(v, (bytes, bytearray)):
         return v.decode("latin-1")

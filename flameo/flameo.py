@@ -813,6 +813,14 @@ _MW_SLOT_NAMES = 2
 _HANDLER_META: dict = {}
 _MIDDLEWARE_META: dict = {}
 
+if sys.platform == "win32":
+    loop = asyncio.ProactorEventLoop()
+    asyncio.set_event_loop(loop)
+else:
+    import uvloop
+    loop = uvloop.new_event_loop()
+    asyncio.set_event_loop(loop)
+
 _LOG_SEMAPHORE_LIMIT = 64
 _log_semaphore: "asyncio.Semaphore | None" = None
 
