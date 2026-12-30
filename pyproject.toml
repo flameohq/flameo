@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flameo"
-version = "1.0.0"
+version = "1.0.1"
 description = "An asynchronous Python web framework with ASGI and RSGI support"
 readme = "README.md"
 authors = [
@@ -42,7 +42,7 @@ classifiers = [
 dependencies = [
   "aiofiles>=23",
   "aiosqlite>=0.20",
-  "granian[reload]>=2",
+  "granian[reload]>=2.8,<3",
   "fastsimdjson>=2.2,<3",
   "pydantic>=2.0",
   "uvloop>=0.19; platform_system != 'Windows'",

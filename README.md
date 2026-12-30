@@ -9,7 +9,7 @@
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)](https://github.com/flameohq/flameo/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/flameohq/flameo)
-[![Version](https://img.shields.io/badge/version-1.0.0-blue)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-1.0.1-blue)](pyproject.toml)
 [![Protocols](https://img.shields.io/badge/protocols-ASGI%20%7C%20RSGI-ff6b35)](#asgi-rsgi-and-uvloop)
 
 </div>
